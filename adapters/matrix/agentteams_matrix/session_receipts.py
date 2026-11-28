@@ -8,6 +8,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import subprocess
 from types import SimpleNamespace
 from urllib.parse import quote
 
@@ -18,30 +19,50 @@ RECEIPT_TYPE = "com.agentteams.session_receipt"
 PENDING_KEY = "agentteams_session_receipts"
 
 
-async def imports_unavailable_browser_sdk(agent, call):
-    if call.name != "browser":
-        return False
-    arguments = json.loads(call.input) if isinstance(call.input, str) else call.input
-    code = arguments.get("code") if isinstance(arguments, dict) else None
-    if not isinstance(code, str):
-        return False
+def _browser_driver_error() -> str | None:
+    from playwright._impl._driver import compute_driver_executable
+    from playwright.sync_api import Error
+
     try:
-        tree = ast.parse(code)
-    except SyntaxError:
-        return False
-    unavailable = {"browser_sdk", "qwenpaw.agents.skills.browser_sdk"}
-    if not any((isinstance(node, ast.ImportFrom) and not node.level and node.module in unavailable) or
-               (isinstance(node, ast.Import) and any(alias.name in unavailable for alias in node.names))
-               for node in tree.body):
-        return False
+        node, _ = compute_driver_executable()
+        subprocess.run([node, "--version"], capture_output=True, text=True, check=True, timeout=3)
+    except subprocess.CalledProcessError as error:
+        return (error.stderr.strip() or str(error))[:240]
+    except (Error, OSError, subprocess.TimeoutExpired) as error:
+        return str(error)[:240]
+    return None
+
+
+async def browser_preflight_error(agent, call) -> str | None:
+    if call.name != "browser":
+        return None
     from agentscope.tool import FunctionTool
     from qwenpaw.agents.tools.browser import browser
     from qwenpaw.governance.tool_adapter import _policy_tool_call
 
     toolkit = getattr(agent, "toolkit", None)
     tool = await toolkit.get_tool(call.name) if toolkit else None
-    return (isinstance(tool, FunctionTool) and type(tool).call is FunctionTool.call
-            and type(tool).__call__ in {FunctionTool.__call__, _policy_tool_call} and tool._func is browser)
+    if not (isinstance(tool, FunctionTool) and type(tool).call is FunctionTool.call
+            and type(tool).__call__ in {FunctionTool.__call__, _policy_tool_call} and tool._func is browser):
+        return None
+
+    arguments = json.loads(call.input) if isinstance(call.input, str) else call.input
+    code = arguments.get("code") if isinstance(arguments, dict) else None
+    if not isinstance(code, str):
+        return None
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return None
+    unavailable = {"browser_sdk", "qwenpaw.agents.skills.browser_sdk"}
+    if any((isinstance(node, ast.ImportFrom) and not node.level and node.module in unavailable) or
+           (isinstance(node, ast.Import) and any(alias.name in unavailable for alias in node.names))
+           for node in tree.body):
+        return "浏览器脚本尚未执行。请删除 Browser SDK 的 import 语句，直接使用 await Browser.connect()。"
+    detail = await asyncio.to_thread(_browser_driver_error)
+    if detail:
+        return f"内置浏览器驱动无法启动，浏览器脚本尚未执行。{detail}。请改用已配置的浏览器 MCP。"
+    return None
 
 
 class SessionReceipts:
@@ -252,11 +273,10 @@ class SessionReceiptMiddleware(MiddlewareBase):
                 yield ToolResponse(state="error", content=[TextBlock(
                     text="Batch execution is unavailable for this managed turn. Call each required tool directly.")])
                 return
-            if await imports_unavailable_browser_sdk(agent, call):
+            if error := await browser_preflight_error(agent, call):
                 from agentscope.message import TextBlock
                 from agentscope.tool import ToolResponse
-                yield ToolResponse(state="error", content=[TextBlock(
-                    text="浏览器脚本尚未执行。请删除 Browser SDK 的 import 语句，直接使用 await Browser.connect()。")])
+                yield ToolResponse(state="error", content=[TextBlock(text=error)])
                 return
             from agentteams_matrix.message_execution import guarded_tool, read_only_registration, canonical_registration, driver_registration, native_shell_registration
             server_path = self.ctx.extras.get('agentteams_task_server_path')
