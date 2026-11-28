@@ -324,12 +324,38 @@ def test_unavailable_browser_sdk_import_is_rejected_before_tool_admission(module
     asyncio.run(scenario())
 
 
+def test_unlaunchable_native_browser_is_rejected_before_a_tool_operation(monkeypatch):
+    from qwenpaw.agents.tools.browser import browser
+    from qwenpaw.governance import PolicyGuardedTool
+
+    module = middleware_module()
+    monkeypatch.setattr(module, "_browser_driver_error", lambda: "libatomic.so.1: cannot open shared object file")
+    tool = PolicyGuardedTool(browser, name="browser")
+    agent = SimpleNamespace(toolkit=SimpleNamespace(get_tool=AsyncMock(return_value=tool)))
+    ctx = SimpleNamespace(request=SimpleNamespace(channel_meta={}), extras={})
+    hook = module.SessionReceiptMiddleware(ctx)
+    hook._message_turn = AsyncMock(return_value=(object(), {"identity": {"event_key": "e"}, "lock": asyncio.Lock()}))
+    call = ToolCallBlock(id="browser-call", name="browser", input=json.dumps({"code": "await Browser.connect()"}))
+
+    async def native(**kwargs):
+        pytest.fail("unlaunchable browser entered the durable tool operation")
+        yield
+
+    async def scenario():
+        result, = [item async for item in hook.on_acting(agent, {"tool_call": call}, native)]
+        assert result.state == "error"
+        assert "libatomic.so.1" in str(result.content)
+        assert "MCP" in str(result.content)
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize(('native_browser', 'code'), [
     (True, 'b = await Browser.connect()'),
     (True, 'note = "from browser_sdk import Browser"'),
     (False, 'from browser_sdk import Browser'),
 ])
-def test_other_browser_calls_retain_native_admission(native_browser, code):
+def test_other_browser_calls_retain_native_admission(monkeypatch, native_browser, code):
     from qwenpaw.agents.tools.browser import browser
     from qwenpaw.governance import PolicyGuardedTool
     async def custom_browser(code):
@@ -337,4 +363,6 @@ def test_other_browser_calls_retain_native_admission(native_browser, code):
     tool = PolicyGuardedTool(browser if native_browser else custom_browser, name='browser')
     agent = SimpleNamespace(toolkit=SimpleNamespace(get_tool=AsyncMock(return_value=tool)))
     call = ToolCallBlock(id='b', name='browser', input=json.dumps({'code': code}))
-    assert not asyncio.run(middleware_module().imports_unavailable_browser_sdk(agent, call))
+    module = middleware_module()
+    monkeypatch.setattr(module, "_browser_driver_error", lambda: None)
+    assert asyncio.run(module.browser_preflight_error(agent, call)) is None
