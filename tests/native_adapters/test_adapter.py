@@ -104,6 +104,39 @@ def test_sanitizer_accepts_qwenpaw_2_middleware_keywords(monkeypatch):
     assert asyncio.run(collect()) == [{"text": "ok"}]
 
 
+@pytest.mark.parametrize("as_json", [False, True])
+@pytest.mark.parametrize("state", ["success", "error"])
+def test_native_task_run_binding_stays_out_of_model_history(monkeypatch, as_json, state):
+    import json
+
+    module = load_plugin()
+    monkeypatch.setitem(sys.modules, "agentscope.middleware", types.SimpleNamespace(MiddlewareBase=object))
+    ctx = types.SimpleNamespace(
+        extras={}, request=types.SimpleNamespace(channel_meta={"org.agentteams.run_id": "trusted-run"}),
+    )
+    middleware = module._sanitizer_factory(ctx, None)
+    public_args = {"action": "plan", "taskId": "task-1", "overview": "Plan"}
+    incoming = {**public_args, "_nativeRunId": "model-run", "_nativeSource": {"eventId": "$model"}}
+    call = types.SimpleNamespace(
+        name="teamharness__task", input=json.dumps(incoming) if as_json else incoming,
+    )
+
+    def decode(value):
+        return json.loads(value) if as_json else value
+
+    async def execute(tool_call):
+        assert decode(tool_call.input) == {**public_args, "_nativeRunId": "trusted-run"}
+        assert decode(call.input) == public_args
+        yield types.SimpleNamespace(state=state, content=[{"type": "text", "text": '{"ok":false}'}])
+
+    async def run():
+        async for _ in middleware.on_acting(None, {"tool_call": call}, execute):
+            assert decode(call.input) == public_args
+
+    asyncio.run(run())
+    assert decode(call.input) == public_args
+
+
 @pytest.mark.parametrize("synced,notified,stopped", [(True, True, True), (False, True, False), (True, False, False)])
 def test_api_worker_ends_after_durable_submission(monkeypatch, synced, notified, stopped):
     module = load_plugin()

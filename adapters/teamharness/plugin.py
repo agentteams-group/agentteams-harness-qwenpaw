@@ -7,6 +7,7 @@ import asyncio
 import json
 import logging
 from functools import lru_cache
+from copy import copy
 from contextvars import ContextVar
 from contextlib import nullcontext
 import os
@@ -617,8 +618,8 @@ def _sanitizer_factory(_ctx: Any, _agent_config: Any):
             creation_source, related_sources = "", None
             task_tool = _is_task_tool(str(getattr(call, "name", "")))
             if task_tool and isinstance(args, dict):
-                args.pop("_nativeSource", None)
-                args.pop("_nativeRunId", None)
+                args = {key: value for key, value in args.items() if key not in {"_nativeSource", "_nativeRunId"}}
+                call.input = json.dumps(args, ensure_ascii=False) if json_input else args.copy()
                 if _ctx is not None and args.get("action") in {"plan", "accept", "reject"}:
                     run = _request_meta(_ctx.request).get("org.agentteams.run_id")
                     if run:
@@ -652,8 +653,11 @@ def _sanitizer_factory(_ctx: Any, _agent_config: Any):
                     creation_source = selected["eventId"]
                     related_sources = selected.get("relatedSources")
                     args["_nativeSource"] = selected
-                if json_input:
-                    call.input = json.dumps(args, ensure_ascii=False)
+                # Keep trusted routing on the execution copy so the model's
+                # tool history contains only public arguments.
+                execution_call = copy(call)
+                execution_call.input = json.dumps(args, ensure_ascii=False) if json_input else args
+                input_kwargs = {**input_kwargs, "tool_call": execution_call}
             if name == "execute_shell_command" and isinstance(args, dict) and os.getenv("AGENTTEAMS_AGENT_ROLE") in {"manager", "leader", "team_leader"}:
                 requested = receipts.creation_command_input(args.get("command"))
                 if requested is not None:
@@ -729,7 +733,7 @@ def _sanitizer_factory(_ctx: Any, _agent_config: Any):
                                 and (result.get("task") or {}).get("status") == "submitted"):
                             self._submitted_task = _execution_task.get()
                 _sanitize(item)
-                if creation_source and getattr(item, "state", None) in {"success", "error"}:
+                if creation_source and not task_tool and getattr(item, "state", None) in {"success", "error"}:
                     # Keep per-call native routing out of the model's saved
                     # invocation, while retaining the actual returned receipt.
                     call.input = original_input

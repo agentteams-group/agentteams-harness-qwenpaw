@@ -42,8 +42,8 @@ class NativeTaskReceiptTest(unittest.TestCase):
                         args = ({"command": "agt task create --leader lead --title Second --input-id input-2"}
                                 if cli else {"action": "create", "leader": "lead", "title": "Second", "inputId": "input-2"})
                         call = SimpleNamespace(name="execute_shell_command" if cli else "teamharness__task", input=args)
-                        async def execute(**_):
-                            observed.append(json.loads(json.dumps(call.input)))
+                        async def execute(tool_call):
+                            observed.append(json.loads(json.dumps(tool_call.input)))
                             result = {"sourceEventId": "$second", "task": {"id": "main", "kind": "main", "status": "planned"},
                                       "notification": {"status": "queued", "eventId": "handoff", "recipient": "lead"}}
                             yield ToolResponse(state="success", content=[{"type": "text", "text": json.dumps(result)}])
