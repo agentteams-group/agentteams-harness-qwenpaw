@@ -170,13 +170,16 @@ def test_same_process_recovers_a_closed_turn_when_saved_tool_return_becomes_avai
     assert channel.enqueue_recovered_task.call_args.args[0]['meta']['task_execution']['generation'] == 2
 
 
-@pytest.mark.parametrize('failure,retry', [('transport', True), ('iterations', True), ('cancelled', False), ('business', False)])
+@pytest.mark.parametrize('failure,retry', [('transport', True), ('stream_idle', True), ('async_timeout', True), ('iterations', True), ('cancelled', False), ('business', False)])
 def test_only_transport_failure_requests_native_task_retry(failure, retry):
     import httpx
     from unittest.mock import Mock, patch
     from agentteams_matrix.channel import AgentTeamsMatrixChannel, NativeIterationLimit
     from qwenpaw.app.channels.base import BaseChannel
+    from qwenpaw.providers.retry_chat_model import StreamIdleTimeoutError
     error = {'iterations': NativeIterationLimit('native stop'), 'transport': httpx.RemoteProtocolError('incomplete chunked read'),
+             'stream_idle': StreamIdleTimeoutError('fixture-model', 300),
+             'async_timeout': TimeoutError('deadline exceeded'),
              'cancelled': asyncio.CancelledError(), 'business': RuntimeError('task failed')}[failure]
     async def stream(self, payload):
         yield None
