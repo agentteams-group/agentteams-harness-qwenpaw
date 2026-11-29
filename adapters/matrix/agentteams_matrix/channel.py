@@ -848,7 +848,7 @@ class AgentTeamsMatrixChannel(BaseChannel):
             try:
                 async for item in stream:
                     yield item
-            except (httpx.TransportError, NativeIterationLimit) as exc:
+            except (httpx.TransportError, TimeoutError, NativeIterationLimit) as exc:
                 interrupted = True
                 retry_transport = True
                 iteration_limit = isinstance(exc, NativeIterationLimit)
