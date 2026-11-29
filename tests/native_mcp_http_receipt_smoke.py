@@ -111,6 +111,8 @@ async def run_case(outcome):
             stream = module.guarded_tool(owner, {'identity':{'task_id':'task'}, 'lock':asyncio.Lock()},
                 SimpleNamespace(id=call_id, name='record', input={}), execute, {}, driver_name='fixture')
             return [item async for item in stream]
+        if outcome == 'offline':
+            await client.close()
         if outcome == 'disconnect':
             try:
                 await asyncio.wait_for(invoke('first'), timeout=8)
@@ -124,10 +126,14 @@ async def run_case(outcome):
             assert result[0].state == 'error'
             receipt = owner.finish_tools.call_args.args[2][0]
             assert receipt['status'] == 'error'
-            assert 'effect' not in receipt, 'A failed response does not prove no partial effects'
+            if outcome == 'offline':
+                assert receipt['effect'] == 'none' and not effects
+                await client.connect()
+            else:
+                assert 'effect' not in receipt, 'A failed response does not prove no partial effects'
             result = await asyncio.wait_for(invoke('second'), timeout=8)
             assert result[0].state == 'success'
-            assert len(effects) == 2, 'The failed call was replayed'
+            assert len(effects) == (1 if outcome == 'offline' else 2), 'The failed call was replayed'
         print('PASS:', outcome, flush=True)
     finally:
         await client.close()
@@ -137,5 +143,5 @@ async def run_case(outcome):
 
 
 if __name__ == '__main__':
-    for outcome in ['http', 'server_error', 'disconnect']:
+    for outcome in ['offline', 'http', 'server_error', 'disconnect']:
         asyncio.run(run_case(outcome))

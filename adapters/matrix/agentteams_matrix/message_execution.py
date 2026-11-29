@@ -400,7 +400,7 @@ async def guarded_tool(owner, turn, call, next_handler, kwargs, *, registration=
         finish = owner.message_finish_tools if message else owner.finish_tools
         request = {"id": call_id, "name": call.name, "arguments": arguments}
         if driver_name:
-            request['pre_effect_error_codes'] = ['DRIVER_POLICY_DENIED']
+            request['pre_effect_error_codes'] = ['DRIVER_POLICY_DENIED', 'MCP_NOT_DISPATCHED']
         if native_shell:
             request.setdefault('pre_effect_error_codes', []).append('NATIVE_PROCESS_GUARD_DENIED')
         if read_only:
@@ -417,7 +417,14 @@ async def guarded_tool(owner, turn, call, next_handler, kwargs, *, registration=
                               and item.metadata.get('driver_id') == driver_name
                               and item.metadata.get('operation') == 'invoke')
                     shell_denied = native_shell and native_mcp.get('process_guard_denied') is True
-                    denied = driver_denied or shell_denied
+                    denied_code = None
+                    if shell_denied:
+                        denied_code = 'NATIVE_PROCESS_GUARD_DENIED'
+                    elif driver_denied:
+                        denied_code = 'DRIVER_POLICY_DENIED'
+                    elif driver_name and native_mcp.get('not_dispatched'):
+                        denied_code = 'MCP_NOT_DISPATCHED'
+                    denied = denied_code is not None
                     if item.state != "success" and not (item.state == "error" and (read_only or denied or (driver_name and native_mcp.get('received')))):
                         raise RecoveryConflict("Native tool outcome requires verification")
                     final = item
@@ -431,7 +438,7 @@ async def guarded_tool(owner, turn, call, next_handler, kwargs, *, registration=
             if read_only or denied:
                 result["effect"] = "none"
             if denied:
-                result['error_code'] = 'NATIVE_PROCESS_GUARD_DENIED' if shell_denied else 'DRIVER_POLICY_DENIED'
+                result['error_code'] = denied_code
         saved = await asyncio.to_thread(finish, identity, operation, [result])
         turn["checkpoint_digest"] = (saved["checkpoint_digest"] if message else
                                       Recovery.digest(saved['execution'].get('checkpoint')))
