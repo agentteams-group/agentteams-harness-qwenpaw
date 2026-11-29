@@ -30,6 +30,7 @@ class TaskExecution:
         self.admitted = tracker._agentteams_task_admissions
         self.native_active = tracker._agentteams_task_native_active
         self.failed_retries = tracker._agentteams_task_failed_retries
+        self.receipt_recovery = set()
         self.lock = tracker._agentteams_task_admission_lock
         self.sessions = WorkerSessions("qwenpaw", recovery=self.recovery)
         self.matrix = WorkerMatrix("qwenpaw", recovery=self.recovery)
@@ -194,24 +195,29 @@ class TaskExecution:
                 if source_room is not None and entry["task"].get("room_id") != source_room:
                     continue
                 execution = entry["task"].get("execution") or {}
+                admission = (team, task_id, execution.get("generation"))
                 if (execution.get("process_id") == self.recovery.process
                         and execution.get("instance_id") == snapshot["instance_id"]
                         and execution.get("state") != "released"
-                        and (team, task_id, execution.get("generation")) in self.admitted):
-                    admission = (team, task_id, execution.get("generation"))
+                        and admission in self.admitted):
                     if source:
                         await self.assignments.accept({"task_id": task_id, "team_id": team,
                             "generation": admission[2], "instance_id": snapshot["instance_id"],
                             "process_id": self.recovery.process}, source, source_text)
                         continue
-                    # A live native turn owns its checkpoints and reply. Once
-                    # fully closed, only a saved pending reply may be retried.
+                    # Leave a live turn alone. A closed turn may settle a
+                    # stored tool return or deliver a saved reply.
                     checkpoint = execution.get("checkpoint") or {}
                     submitted_report = (entry["task"]["status"] in {"submitted", "completed"}
                                         and entry["task"].get("result_path")
                                         and checkpoint.get("delivery") != "delivered")
-                    if (admission in self.native_active
-                            or checkpoint.get("delivery") != "pending" and not submitted_report):
+                    if admission in self.native_active:
+                        continue
+                    if (execution.get("state") == "needs_verification"
+                            and (checkpoint.get("operation") or {}).get("state") == "started"):
+                        self.receipt_recovery.add(admission)
+                    if (admission not in self.receipt_recovery
+                            and checkpoint.get("delivery") != "pending" and not submitted_report):
                         continue
                 try:
                     claimed = await asyncio.to_thread(self.recovery.claim, snapshot, entry)
@@ -232,6 +238,12 @@ class TaskExecution:
                             "generation": task["execution"]["generation"],
                             "instance_id": task["execution"]["instance_id"],
                             "process_id": self.recovery.process}
+                if admission in self.receipt_recovery:
+                    if identity["generation"] == admission[2]:
+                        await self.retry_failed(identity)
+                        self.receipt_recovery.discard(admission)
+                        continue
+                    self.receipt_recovery.discard(admission)
                 cp = task["execution"].get("checkpoint") or {}
                 if cp.get("delivery") == "pending":
                     try:

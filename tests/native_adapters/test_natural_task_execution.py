@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock
 import pytest
 from adapter_fixture import HARNESS, core_source
 sys.path.insert(0, str(core_source() / 'shared/lib'))
-from task_recovery import Recovery, RecoveryConflict
+from task_recovery import Recovery, RecoveryConflict, RecoveryUnavailable
 
 
 @pytest.fixture
@@ -30,6 +30,7 @@ def execution():
     run.channel, run.recovery = channel, authority
     run.lock, run.admitted, run.native_active = asyncio.Lock(), set(), set()
     run.failed_retries = set()
+    run.receipt_recovery = set()
     run.matrix = SimpleNamespace(start=lambda: None)
     run.select_session = AsyncMock(return_value='actual-native-session')
     run.deliver = AsyncMock()
@@ -115,6 +116,56 @@ def test_same_process_reclaims_released_failed_turn_without_an_at_message(execut
         task['execution'].update(state='active', generation=2)
         return {'task': copy.deepcopy(task), 'spec': 'Continue verified progress'}
     authority.claim = claim
+    asyncio.run(run.recover())
+    assert channel.enqueue_recovered_task.call_args.args[0]['meta']['task_execution']['generation'] == 2
+
+
+def test_same_process_recovers_a_closed_turn_when_saved_tool_return_becomes_available(execution):
+    from unittest.mock import Mock
+    run, task, identity, authority, channel = execution
+    current = task['execution']
+    operation = {'state': 'started'}
+    current.update(state='needs_verification')
+    current['checkpoint']['operation'] = operation
+    admission = ('team', 'T', 1)
+    run.admitted.add(admission)
+    run.native_active.add(admission)
+    stored = False
+
+    def claim(*args):
+        if current['state'] == 'released':
+            current.update(state='active', generation=2)
+        elif stored:
+            current['state'] = 'active'
+            operation['state'] = 'verified'
+        return {'task': copy.deepcopy(task), 'spec': 'Continue verified progress'}
+
+    def release(_):
+        assert operation['state'] == 'verified'
+        if authority.release_failed_turn.call_count == 1:
+            raise RecoveryUnavailable('Controller connection interrupted after tool settlement')
+        current['state'] = 'released'
+        return True
+
+    authority.claim = Mock(side_effect=claim)
+    authority.release_failed_turn = Mock(side_effect=release)
+    asyncio.run(run.recover())
+    authority.claim.assert_not_called()
+
+    run.native_closed(identity)
+    asyncio.run(run.recover())
+    assert authority.claim.call_count == 1
+    authority.release_failed_turn.assert_not_called()
+    channel.enqueue_recovered_task.assert_not_awaited()
+
+    stored = True
+    with pytest.raises(RecoveryUnavailable):
+        asyncio.run(run.recover())
+    asyncio.run(run.recover())
+    assert authority.release_failed_turn.call_count == 2
+    authority.release_failed_turn.assert_called_with(identity)
+    channel.enqueue_recovered_task.assert_not_awaited()
+
     asyncio.run(run.recover())
     assert channel.enqueue_recovered_task.call_args.args[0]['meta']['task_execution']['generation'] == 2
 
