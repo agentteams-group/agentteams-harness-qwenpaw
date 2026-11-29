@@ -1,5 +1,6 @@
 import json
 from pathlib import Path
+import runpy
 
 import yaml
 
@@ -8,16 +9,19 @@ ROOT = (Path(__file__).resolve().parents[2] if (Path(__file__).resolve().parents
 WORKFLOW = ROOT / ".github" / "workflows" / "test-integration.yml"
 
 
-def test_integration_workflow_runs_qwenpaw_like_copaw() -> None:
+def test_integration_workflow_keeps_qwenpaw_in_the_default_harness_plan() -> None:
     workflow = yaml.load(
         WORKFLOW.read_text(encoding="utf-8"),
         Loader=yaml.BaseLoader,
     )
 
-    pull_request_paths = workflow["on"]["pull_request"]["paths"]
-    push_paths = workflow["on"]["push"]["paths"]
-    assert "qwenpaw/**" in pull_request_paths
-    assert "qwenpaw/**" in push_paths
+    assert "labeled" in workflow["on"]["pull_request"]["types"]
+    assert "unlabeled" in workflow["on"]["pull_request"]["types"]
+    assert "qwenpaw/**" in workflow["on"]["push"]["paths"]
+    select_harnesses = runpy.run_path(str(ROOT / "hack" / "ci-integration-plan.py"))["select_harnesses"]
+    assert select_harnesses("pull_request", [])["harnesses"] == ["qwenpaw"]
+    assert select_harnesses("pull_request", ["CI:HARNESS-CODEX"])["harnesses"] == ["qwenpaw", "codex"]
+    assert "copaw" not in select_harnesses("pull_request", ["ci:all"])["harnesses"]
 
     independent_build = workflow["jobs"]["build-images-independent"]
     build_targets = json.loads(independent_build["with"]["targets"])
