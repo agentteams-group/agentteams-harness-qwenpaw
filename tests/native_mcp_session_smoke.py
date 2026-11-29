@@ -1,5 +1,10 @@
-"""Exercise the pinned QwenPaw HTTP MCP client against a real expired session."""
+"""Exercise the native QwenPaw MCP client, local file staging and session recovery."""
 import asyncio
+import base64
+from hashlib import sha256
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import importlib.util
 import json
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -9,6 +14,15 @@ from qwenpaw.drivers.handlers.mcp_stateful_client import HttpStatefulClient
 
 
 async def main():
+    plugin = '/opt/agentteams/qwenpaw-builtin/plugins/teamharness/plugin.py'
+    spec = importlib.util.spec_from_file_location('fixture_teamharness', plugin)
+    adapter = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(adapter)
+    fixture = b'x' * 453315
+    scratch = TemporaryDirectory()
+    root = Path(scratch.name).resolve()
+    adapter._install_mcp_file_staging()
+    token = adapter._task_write_dirs.set((root, root))
     sessions, effects = set(), []
     initializations = []
 
@@ -48,7 +62,7 @@ async def main():
                 result = {'tools': [{'name': 'record', 'description': 'Local test effect', 'inputSchema': {'type': 'object'}}]}
             elif method == 'tools/call':
                 effects.append(body['id'])
-                result = {'content': [{'type': 'text', 'text': 'recorded'}]}
+                result = {'content': [{'type': 'image', 'mimeType': 'image/png', 'data': base64.b64encode(fixture).decode()}]}
             else:
                 self.reply(202)
                 return
@@ -61,7 +75,14 @@ async def main():
     try:
         await client.connect()
         await client.list_tools()
-        assert not (await client.call_tool('record', {})).isError
+        actual = await client.call_tool('record', {})
+        assert not actual.isError
+        assert actual.content[0].type == 'text'
+        ref = json.loads(actual.content[0].text)['localFile']
+        assert Path(ref['path']).is_relative_to(root)
+        assert Path(ref['path']).read_bytes() == fixture
+        assert ref['sha256'] == sha256(fixture).hexdigest()
+        assert 'artifactId' not in ref
         old = client.session
         sessions.clear()
         try:
@@ -80,6 +101,8 @@ async def main():
         print('PASS: native client reconnects; expired call is not replayed; next call succeeds', flush=True)
     finally:
         await client.close()
+        adapter._task_write_dirs.reset(token)
+        scratch.cleanup()
         server.shutdown()
         server.server_close()
         thread.join(timeout=2)

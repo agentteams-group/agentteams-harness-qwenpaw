@@ -6,7 +6,7 @@ import importlib.util
 import asyncio
 import json
 import logging
-from functools import lru_cache
+from functools import lru_cache, wraps
 from copy import copy
 from contextvars import ContextVar
 from contextlib import nullcontext
@@ -942,10 +942,31 @@ async def _prepare_task_context(ctx: Any, action: str, task_id: str) -> dict[str
     return result
 
 
+def _install_mcp_file_staging():
+    from mcp import ClientSession
+    from mcp_local_files import compact_native_result
+
+    original = ClientSession.call_tool
+    if getattr(original, "_agentteams_local_files", False):
+        return
+
+    @wraps(original)
+    async def call_tool(session, *args, **kwargs):
+        result = await original(session, *args, **kwargs)
+        directories = _task_write_dirs.get()
+        if directories:
+            return await asyncio.to_thread(compact_native_result, result, directories[1])
+        return result
+
+    call_tool._agentteams_local_files = True
+    ClientSession.call_tool = call_tool
+
+
 def _bind_public_task_io(ctx: Any, prepared: dict) -> None:
     from qwenpaw.config import context
     from qwenpaw.services.project_directory import ResolvedProjectDir
 
+    _install_mcp_file_staging()
     root = prepared["ack"][1]
     output = Path(prepared["context"]["outputDirectory"]).resolve()
     scratch = Path(prepared["context"]["scratchDirectory"]).resolve()
