@@ -380,7 +380,56 @@ def native_driver_receipt(*, native_shell=False):
         observer.reset(token)
 
 
-async def guarded_tool(owner, turn, call, next_handler, kwargs, *, registration=None, read_only=False, driver_name=None, native_shell=False):
+@contextmanager
+def native_browser_receipt():
+    """Observe a returned browser result and uncertainty at the delegated control link."""
+    from qwenpaw.browser.execution.subprocess_plane import LinkServer
+    from qwenpaw.browser.execution.wire import ExecResult
+
+    observer = getattr(LinkServer, '_agentteams_result_observer', None)
+    if observer is None:
+        observer = ContextVar('agentteams_browser_result', default=None)
+        execute = LinkServer.execute
+        send = LinkServer._send
+        active = {}
+
+        async def observed_send(self, kind, payload):
+            # The reader task sends delegated control responses outside the
+            # calling task's context. The connection admits one call at a time.
+            state = active.get(self)
+            if state is not None and kind == 'ctrl_result' and 'error' in payload:
+                state['uncertain'] = True
+            return await send(self, kind, payload)
+
+        async def observed_execute(self, request):
+            receipt = observer.get()
+            if receipt is None:
+                return await execute(self, request)
+            state = {}
+            active[self] = state
+            try:
+                result = await execute(self, request)
+                if (type(result) is ExecResult and result.request_id == request.request_id
+                        and result.error is not None and not state.get('uncertain')):
+                    receipt['received'] = True
+                return result
+            finally:
+                active.pop(self, None)
+
+        LinkServer._send = observed_send
+        LinkServer.execute = observed_execute
+        LinkServer._agentteams_result_observer = observer
+
+    receipt = {}
+    token = observer.set(receipt)
+    try:
+        yield receipt
+    finally:
+        observer.reset(token)
+
+
+async def guarded_tool(owner, turn, call, next_handler, kwargs, *, registration=None, read_only=False,
+                       driver_name=None, native_shell=False, native_browser=False):
     """Save the terminal response of the exact admitted SDK call."""
     from agentscope.tool import ToolResponse
     from task_operation import tool_policy
@@ -407,7 +456,9 @@ async def guarded_tool(owner, turn, call, next_handler, kwargs, *, registration=
             request["read_only"] = True
         operation = await asyncio.to_thread(begin, identity, [request])
         final = None
-        with (native_driver_receipt(native_shell=native_shell) if driver_name or native_shell else nullcontext({})) as native_mcp:
+        driver_receipt = native_driver_receipt(native_shell=native_shell) if driver_name or native_shell else nullcontext({})
+        browser_receipt = native_browser_receipt() if native_browser else nullcontext({})
+        with driver_receipt as native_mcp, browser_receipt as browser_result:
             async for item in next_handler(**kwargs):
                 if final is not None:
                     raise RecoveryConflict("Native tool emitted output after its final result")
@@ -425,7 +476,9 @@ async def guarded_tool(owner, turn, call, next_handler, kwargs, *, registration=
                     elif driver_name and native_mcp.get('not_dispatched'):
                         denied_code = 'MCP_NOT_DISPATCHED'
                     denied = denied_code is not None
-                    if item.state != "success" and not (item.state == "error" and (read_only or denied or (driver_name and native_mcp.get('received')))):
+                    received_error = (read_only or denied or (driver_name and native_mcp.get('received'))
+                                      or browser_result.get('received'))
+                    if item.state != "success" and not (item.state == "error" and received_error):
                         raise RecoveryConflict("Native tool outcome requires verification")
                     final = item
                 else:

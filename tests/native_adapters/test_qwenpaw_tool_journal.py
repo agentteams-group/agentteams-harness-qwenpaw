@@ -304,8 +304,13 @@ def test_real_agent_awaits_model_admission_before_provider(scope, blocked):
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize('module', ['browser_sdk', 'qwenpaw.agents.skills.browser_sdk'])
-def test_unavailable_browser_sdk_import_is_rejected_before_tool_admission(module):
+@pytest.mark.parametrize('statement', [
+    'from browser_sdk import Browser',
+    'from qwenpaw.agents.skills.browser_sdk import Browser',
+    'from qwenpaw.agents.skills.browser import Browser',
+    'if True:\n    import qwenpaw.agents.skills.browser as sdk',
+])
+def test_unavailable_browser_sdk_import_is_rejected_before_tool_admission(statement):
     from qwenpaw.agents.tools.browser import browser
     from qwenpaw.governance import PolicyGuardedTool
     tool = PolicyGuardedTool(browser, name='browser')
@@ -313,7 +318,7 @@ def test_unavailable_browser_sdk_import_is_rejected_before_tool_admission(module
     ctx = SimpleNamespace(request=SimpleNamespace(channel_meta={}), extras={})
     hook = middleware(ctx)
     hook._message_turn = AsyncMock(return_value=(object(), {'identity': {'event_key': 'e'}, 'lock': asyncio.Lock()}))
-    code = f'print("would run")\nfrom {module} import Browser\nb = await Browser.connect()'
+    code = f'print("would run")\n{statement}\nb = await Browser.connect()'
     call = ToolCallBlock(id='browser-call', name='browser', input=json.dumps({'code': code}))
     async def native(**kwargs):
         pytest.fail('invalid browser input reached the native kernel')
@@ -346,6 +351,95 @@ def test_unlaunchable_native_browser_is_rejected_before_a_tool_operation(monkeyp
         assert result.state == "error"
         assert "libatomic.so.1" in str(result.content)
         assert "MCP" in str(result.content)
+
+    asyncio.run(scenario())
+
+
+def test_invalid_builtin_browser_arguments_are_rejected_before_journaling(monkeypatch):
+    from qwenpaw.agents.tools.browser import browser
+    from qwenpaw.governance import PolicyGuardedTool
+
+    module = middleware_module()
+    monkeypatch.setattr(module, "_browser_driver_error", lambda: None)
+    tool = PolicyGuardedTool(browser, name="browser")
+    agent = SimpleNamespace(toolkit=SimpleNamespace(get_tool=AsyncMock(return_value=tool)))
+    ctx = SimpleNamespace(request=SimpleNamespace(channel_meta={}), extras={})
+    hook = module.SessionReceiptMiddleware(ctx)
+    hook._message_turn = AsyncMock(return_value=(object(), {"identity": {"event_key": "e"}, "lock": asyncio.Lock()}))
+    call = ToolCallBlock(id="browser-call", name="browser", input=json.dumps({
+        "code": "await Browser.connect()", "timeout": 5,
+    }))
+
+    async def native(**kwargs):
+        pytest.fail("invalid browser arguments opened a durable tool operation")
+        yield
+
+    async def scenario():
+        result, = [item async for item in hook.on_acting(agent, {"tool_call": call}, native)]
+        assert result.state == "error"
+        assert "timeout" in str(result.content)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(('source','settled'), [
+    ('returned', True),
+    ('different-request', False),
+    ('delegated-error', False),
+    ('no-receipt', False),
+])
+def test_browser_error_requires_a_matching_terminal_native_receipt(monkeypatch, source, settled):
+    from qwenpaw.agents.tools.browser import browser
+    from qwenpaw.governance import PolicyGuardedTool
+    from qwenpaw.browser.execution.subprocess_plane import LinkServer
+    from qwenpaw.browser.execution.wire import ExecRequest, ExecResult
+
+    async def send(self, kind, payload):
+        pass
+
+    async def worker_result(self, request):
+        if source == 'delegated-error':
+            await LinkServer._send(self, 'ctrl_result', {'error': {'detail': 'unavailable'}})
+        return ExecResult(
+            request_id='another-request' if source == 'different-request' else request.request_id,
+            error={'reason': 'script failed'},
+        )
+
+    monkeypatch.setattr(LinkServer, '_send', send)
+    monkeypatch.setattr(LinkServer, 'execute', worker_result)
+    monkeypatch.setattr(LinkServer, '_agentteams_result_observer', None, raising=False)
+    module = middleware_module()
+    monkeypatch.setattr(module, '_browser_driver_error', lambda: None)
+    agent = SimpleNamespace(toolkit=SimpleNamespace(get_tool=AsyncMock(
+        return_value=PolicyGuardedTool(browser, name='browser'),
+    )))
+    receipts = []
+    owner = SimpleNamespace(
+        message_begin_tools=lambda identity, calls: 'started-op',
+        message_finish_tools=lambda identity, operation, results:
+            receipts.extend(results) or {'checkpoint_digest': 'verified'},
+    )
+    request = SimpleNamespace(channel_meta={})
+    hook = module.SessionReceiptMiddleware(SimpleNamespace(request=request, extras={}))
+    hook._message_turn = AsyncMock(return_value=(owner, {'identity': {'event_key': 'e'}, 'lock': asyncio.Lock()}))
+    call = ToolCallBlock(id='browser-call', name='browser', input=json.dumps({'code': 'await page_new()'}))
+
+    async def native(**kwargs):
+        if source != 'no-receipt':
+            await LinkServer.execute(object(), ExecRequest(request_id='browser-request', code='await page_new()'))
+        yield ToolResponse(state='error', content=[TextBlock(text='[API_MISUSE] NameError')])
+
+    async def scenario():
+        if settled:
+            result, = [item async for item in hook.on_acting(agent, {'tool_call':call}, native)]
+            assert result.state == 'error'
+            assert len(receipts) == 1 and receipts[0]['status'] == 'error'
+            assert 'effect' not in receipts[0]
+        else:
+            with pytest.raises(RecoveryConflict, match='requires verification'):
+                async for _ in hook.on_acting(agent, {'tool_call':call}, native):
+                    pass
+            assert not receipts
 
     asyncio.run(scenario())
 

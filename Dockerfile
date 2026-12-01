@@ -42,9 +42,11 @@ RUN if [ -n "${APT_MIRROR}" ]; then \
             /etc/apt/sources.list.d/debian.sources 2>/dev/null || true; \
     fi && \
     apt-get update && apt-get install -y --no-install-recommends \
+        chromium \
         curl \
         git \
         jq \
+        libatomic1 \
         libjemalloc2 \
         socat \
         tzdata \
