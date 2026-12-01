@@ -463,6 +463,9 @@ async def guarded_tool(owner, turn, call, next_handler, kwargs, *, registration=
                 if final is not None:
                     raise RecoveryConflict("Native tool emitted output after its final result")
                 if isinstance(item, ToolResponse):
+                    if item.state == "interrupted" and turn.get("group_stopping"):
+                        yield item
+                        return
                     driver_denied = (driver_name and item.metadata.get('ok') is False
                               and item.metadata.get('type') == 'driver_policy_denied'
                               and item.metadata.get('driver_id') == driver_name

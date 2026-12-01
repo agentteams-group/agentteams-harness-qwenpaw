@@ -21,6 +21,9 @@ async def stream(channel, payload, native, message_run):
 
     identity = meta["message_execution"]
     key = identity["event_key"]
+    messages = channel._task_execution.messages
+    turn = messages.turns[key]
+    turn["group_reply_task"] = None
     pending = []
     producer = asyncio.current_task()
     done = asyncio.Event()
@@ -37,7 +40,10 @@ async def stream(channel, payload, native, message_run):
                     pending.append(control)
                 else:
                     stop = control
-                    producer.cancel()
+                    turn["group_stopping"] = True
+                    # QwenPaw's heartbeat awaits the SDK in a child task.
+                    # Cancel that pull so the stream waits for its cleanup.
+                    (turn["group_reply_task"] or producer).cancel()
             if stop:
                 return
             try:
@@ -49,7 +55,10 @@ async def stream(channel, payload, native, message_run):
     watcher = asyncio.create_task(watch())
     try:
         async for item in native:
-            yield item
+            if not stop:
+                yield item
+        if stop:
+            raise asyncio.CancelledError
         status = "completed"
     finally:
         done.set()
@@ -59,7 +68,7 @@ async def stream(channel, payload, native, message_run):
             for control in pending:
                 await asyncio.to_thread(group.settle, control, "rejected", "run_ended")
             if stop:
-                await asyncio.to_thread(channel._task_execution.messages.matrix.message_cancel, identity)
+                await asyncio.to_thread(messages.matrix.message_cancel, identity)
                 await asyncio.to_thread(group.settle, stop, "stopped")
                 status = "stopped"
         finally:

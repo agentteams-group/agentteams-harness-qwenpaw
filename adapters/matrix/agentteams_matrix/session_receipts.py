@@ -249,6 +249,8 @@ class SessionReceiptMiddleware(MiddlewareBase):
         turn = messages.turns.get(identity["event_key"])
         if not turn or turn["identity"] != identity:
             raise RecoveryConflict("Native Matrix message was replaced before model or tool admission")
+        if turn.get("group_stopping"):
+            raise asyncio.CancelledError
         return messages.matrix, turn
 
     async def on_reasoning(self, agent, input_kwargs, next_handler):
@@ -336,7 +338,19 @@ class SessionReceiptMiddleware(MiddlewareBase):
 
     async def on_reply(self, agent, input_kwargs, next_handler):
         checkpointed = False
-        async for event in next_handler(**input_kwargs):
+        managed = await self._message_turn()
+        turn = managed[1] if managed and "group_reply_task" in managed[1] else None
+        native = next_handler(**input_kwargs)
+        while True:
+            if turn is not None:
+                turn["group_reply_task"] = asyncio.current_task()
+            try:
+                event = await anext(native)
+            except StopAsyncIteration:
+                return
+            finally:
+                if turn is not None:
+                    turn["group_reply_task"] = None
             # AgentScope emits this only after validating and appending inputs,
             # before compression, reasoning, tools, or the final reply.
             if getattr(event, "type", None) == "REPLY_START" and not checkpointed:
