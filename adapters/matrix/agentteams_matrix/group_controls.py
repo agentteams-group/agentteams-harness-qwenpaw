@@ -1,0 +1,98 @@
+"""Route a group-chat supplement through QwenPaw's active session writer."""
+
+import asyncio
+from importlib.util import find_spec
+from types import SimpleNamespace
+
+from task_recovery import Recovery, RecoveryConflict
+
+
+async def stream(channel, payload, native, message_run):
+    meta = payload["meta"]
+    group = None
+    if find_spec("group_matrix"):
+        from group_matrix import GroupRun
+        group = await asyncio.to_thread(GroupRun.start, "qwenpaw", meta["room_id"],
+                                        meta.get("sender_id"), message_run)
+    if not group:
+        async for item in native:
+            yield item
+        return
+
+    identity = meta["message_execution"]
+    key = identity["event_key"]
+    pending = []
+    producer = asyncio.current_task()
+    done = asyncio.Event()
+    stop = None
+    status = "failed"
+
+    async def watch():
+        nonlocal stop
+        while not done.is_set():
+            for control in await asyncio.to_thread(group.poll):
+                if stop or done.is_set():
+                    await asyncio.to_thread(group.settle, control, "rejected", "run_ending")
+                elif control["action"] == "steer":
+                    pending.append(control)
+                else:
+                    stop = control
+                    producer.cancel()
+            if stop:
+                return
+            try:
+                await asyncio.wait_for(done.wait(), 0.5)
+            except TimeoutError:
+                pass
+
+    channel._group_runs[key] = (group, pending)
+    watcher = asyncio.create_task(watch())
+    try:
+        async for item in native:
+            yield item
+        status = "completed"
+    finally:
+        done.set()
+        try:
+            await watcher
+            await native.aclose()
+            for control in pending:
+                await asyncio.to_thread(group.settle, control, "rejected", "run_ended")
+            if stop:
+                await asyncio.to_thread(channel._task_execution.messages.matrix.message_cancel, identity)
+                await asyncio.to_thread(group.settle, stop, "stopped")
+                status = "stopped"
+        finally:
+            del channel._group_runs[key]
+            await asyncio.to_thread(group.close, status)
+
+
+async def before_reasoning(channel, identity, ctx, agent):
+    state = channel._group_runs.get(identity["event_key"])
+    if not state or not state[1]:
+        return
+    from agentscope.message import UserMsg
+
+    group, pending = state
+    room = group.scope["room"]
+    ref = ctx.session_id
+    store = channel._workspace.session
+    address = {"session_id": ref, "user_id": room, "channel": channel.channel}
+    while pending:
+        control = pending.pop(0)
+        key = control["key"]
+        text = control["body"]
+        metadata = {"matrix_room_id": room, "matrix_event_id": control["event_id"]}
+        message = UserMsg(control["sender"], text, id="matrix:" + key, metadata=metadata)
+        await agent.observe(message)
+        snapshot = {**agent.state_dict(), "mode_state": ctx.mode_state}
+        await store.save_session_state(**address, agent=SimpleNamespace(state_dict=lambda: snapshot))
+        saved = await store.get_session_state_dict(**address, allow_not_exist=False)
+        rows = saved["agent"]["state"]["context"]
+        matches = [row for row in rows if row.get("id") == message.id]
+        if (len(matches) != 1 or matches[0].get("metadata") != metadata
+                or [part.get("text") for part in matches[0]["content"]] != [text]):
+            raise RecoveryConflict("QwenPaw did not retain the group supplement")
+        view = await asyncio.to_thread(group.ledger.native_input, key)
+        await asyncio.to_thread(group.ledger.native_committed, key, view, ref, Recovery.digest(saved))
+        await asyncio.to_thread(group.settle, control, "accepted")

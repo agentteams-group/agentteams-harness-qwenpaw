@@ -583,6 +583,7 @@ class AgentTeamsMatrixChannel(BaseChannel):
         self._active_thread_roots: Dict[str, str] = {}
         self._proactive_send_state: Dict[str, Dict[str, Any]] = {}
         self._direct_runs: dict[str, tuple[str, str, asyncio.Task, list, list[str]]] = {}
+        self._group_runs = {}
 
     def set_workspace(self, workspace, command_registry=None) -> None:
         super().set_workspace(workspace, command_registry)
@@ -592,6 +593,9 @@ class AgentTeamsMatrixChannel(BaseChannel):
         if not hasattr(tracker, "_agentteams_direct_runs"):
             tracker._agentteams_direct_runs = {}
         self._direct_runs = tracker._agentteams_direct_runs
+        if not hasattr(tracker, "_agentteams_group_runs"):
+            tracker._agentteams_group_runs = {}
+        self._group_runs = tracker._agentteams_group_runs
 
     async def _publish_direct_execution(
         self, room_id: str, run_id: str, status: str, message_id: str | None = None,
@@ -779,6 +783,13 @@ class AgentTeamsMatrixChannel(BaseChannel):
                 yield item
             return
         room_id, run_id = meta.get("room_id"), meta.get("event_id")
+        if (meta.get("message_execution") and not meta.get("is_dm")
+                and not _is_assistant_turn(meta) and not meta.get("teamharness_matrix_coordination")):
+            from .group_controls import stream
+            message_run = meta.get("org.agentteams.run_id") or _run_id(room_id, run_id, None)
+            async for item in stream(self, payload, super()._stream_with_tracker(payload), message_run):
+                yield item
+            return
         if (_is_assistant_turn(meta) or meta.get("teamharness_matrix_coordination")
                 or not meta.get("is_dm") or not room_id or not run_id):
             async for item in super()._stream_with_tracker(payload):

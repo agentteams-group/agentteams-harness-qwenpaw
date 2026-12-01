@@ -259,6 +259,10 @@ class SessionReceiptMiddleware(MiddlewareBase):
         if managed:
             matrix, turn = managed
             await asyncio.to_thread(matrix.message_current, turn["identity"])
+            channel = await self.ctx.workspace.channel_manager.get_channel("agentteams_matrix")
+            if getattr(channel, "_group_runs", None):
+                from .group_controls import before_reasoning
+                await before_reasoning(channel, turn["identity"], self.ctx, agent)
         async for item in next_handler(**input_kwargs):
             yield item
 
