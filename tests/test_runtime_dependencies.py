@@ -41,3 +41,8 @@ def test_runtime_uses_public_qwenpaw_extension_points_only() -> None:
         "get_access_control_store",
     ):
         assert forbidden not in sources
+
+def test_image_includes_native_browser_runtime():
+    dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+    assert "chromium" in dockerfile.split("&& rm -rf /var/lib/apt/lists/")[0]
+    assert "libatomic1" in dockerfile.split("&& rm -rf /var/lib/apt/lists/")[0]

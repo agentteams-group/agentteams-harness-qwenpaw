@@ -4,6 +4,7 @@ from __future__ import annotations
 import ast
 import asyncio
 import hashlib
+import inspect
 import json
 import logging
 import os
@@ -33,31 +34,44 @@ def _browser_driver_error() -> str | None:
     return None
 
 
-async def browser_preflight_error(agent, call) -> str | None:
+async def native_browser_registration(agent, call) -> bool:
     if call.name != "browser":
-        return None
+        return False
     from agentscope.tool import FunctionTool
     from qwenpaw.agents.tools.browser import browser
     from qwenpaw.governance.tool_adapter import _policy_tool_call
 
     toolkit = getattr(agent, "toolkit", None)
     tool = await toolkit.get_tool(call.name) if toolkit else None
-    if not (isinstance(tool, FunctionTool) and type(tool).call is FunctionTool.call
-            and type(tool).__call__ in {FunctionTool.__call__, _policy_tool_call} and tool._func is browser):
+    return (isinstance(tool, FunctionTool) and type(tool).call is FunctionTool.call
+            and type(tool).__call__ in {FunctionTool.__call__, _policy_tool_call} and tool._func is browser)
+
+
+async def browser_preflight_error(agent, call, *, registered=None) -> str | None:
+    if registered is None:
+        registered = await native_browser_registration(agent, call)
+    if not registered:
         return None
+    from qwenpaw.agents.tools.browser import browser
 
     arguments = json.loads(call.input) if isinstance(call.input, str) else call.input
-    code = arguments.get("code") if isinstance(arguments, dict) else None
+    if not isinstance(arguments, dict):
+        return "浏览器脚本尚未执行。请将 code 作为字符串参数传入。"
+    try:
+        inspect.signature(browser).bind(**arguments)
+    except TypeError as error:
+        return f"浏览器脚本尚未执行。请修正参数：{error}。"
+    code = arguments["code"]
     if not isinstance(code, str):
-        return None
+        return "浏览器脚本尚未执行。请将 code 作为字符串参数传入。"
     try:
         tree = ast.parse(code)
-    except SyntaxError:
-        return None
-    unavailable = {"browser_sdk", "qwenpaw.agents.skills.browser_sdk"}
+    except SyntaxError as error:
+        return f"浏览器脚本尚未执行。请修正 Python 语法：{error.msg}。"
+    unavailable = {"browser_sdk", "qwenpaw.agents.skills.browser", "qwenpaw.agents.skills.browser_sdk"}
     if any((isinstance(node, ast.ImportFrom) and not node.level and node.module in unavailable) or
            (isinstance(node, ast.Import) and any(alias.name in unavailable for alias in node.names))
-           for node in tree.body):
+           for node in ast.walk(tree)):
         return "浏览器脚本尚未执行。请删除 Browser SDK 的 import 语句，直接使用 await Browser.connect()。"
     detail = await asyncio.to_thread(_browser_driver_error)
     if detail:
@@ -273,7 +287,8 @@ class SessionReceiptMiddleware(MiddlewareBase):
                 yield ToolResponse(state="error", content=[TextBlock(
                     text="Batch execution is unavailable for this managed turn. Call each required tool directly.")])
                 return
-            if error := await browser_preflight_error(agent, call):
+            native_browser = await native_browser_registration(agent, call)
+            if error := await browser_preflight_error(agent, call, registered=native_browser):
                 from agentscope.message import TextBlock
                 from agentscope.tool import ToolResponse
                 yield ToolResponse(state="error", content=[TextBlock(text=error)])
@@ -285,7 +300,8 @@ class SessionReceiptMiddleware(MiddlewareBase):
             stream = guarded_tool(*managed, call, next_handler, input_kwargs,
                                   registration=registration, read_only=read_only,
                                   driver_name=await driver_registration(agent, call),
-                                  native_shell=await native_shell_registration(agent, call))
+                                  native_shell=await native_shell_registration(agent, call),
+                                  native_browser=native_browser)
         else:
             stream = next_handler(**input_kwargs)
         async for item in stream:
