@@ -272,11 +272,18 @@ def test_verified_refresh_skips_queued_duplicates_without_skipping_new_inputs(mo
 
 
 @pytest.mark.parametrize("explicit", [False, True])
-def test_leader_intake_uses_only_own_team_admin_without_global_human_registry(monkeypatch, explicit):
+@pytest.mark.parametrize("display_name", [None, "different-name", "团队展示名"])
+def test_leader_intake_uses_only_own_team_admin_without_global_human_registry(monkeypatch, tmp_path, explicit, display_name):
     spec = importlib.util.spec_from_file_location("leader_intake_plugin", SOURCE)
     plugin = importlib.util.module_from_spec(spec); spec.loader.exec_module(plugin)
     monkeypatch.setenv("AGENTTEAMS_AGENT_ROLE", "team_leader")
-    monkeypatch.setenv("AGENTTEAMS_TEAM_NAME", "own-team")
+    monkeypatch.setenv("AGENTTEAMS_TEAM_NAME", display_name or "own-team")
+    if display_name:
+        config = tmp_path / "runtime.yaml"
+        config.write_text(f"team:\n  name: {display_name}\n  resourceName: own-team\n", encoding="utf-8")
+        monkeypatch.setenv("TEAMHARNESS_RUNTIME_CONFIG", str(config))
+    else:
+        monkeypatch.delenv("TEAMHARNESS_RUNTIME_CONFIG", raising=False)
     admin = {"name": "human", **({"matrixUserID": "@external:elsewhere"} if explicit else {})}
     expected = "@external:elsewhere" if explicit else "@human:test"
     reads = []
