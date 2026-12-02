@@ -880,6 +880,27 @@ def _register_trace_hooks(api: Any) -> None:
     api.register_runtime_hook(TraceExit())
 
 
+def _leader_team_resource_name() -> str:
+    # Controller projects this separately from the display/storage name.
+    # Older Controllers omit the field, so retain the existing environment fallback.
+    resource_name = os.environ.get("AGENTTEAMS_TEAM_NAME")
+    if runtime_path := os.getenv("TEAMHARNESS_RUNTIME_CONFIG"):
+        import yaml
+
+        try:
+            runtime = yaml.safe_load(Path(runtime_path).read_text(encoding="utf-8")) or {}
+        except FileNotFoundError:
+            runtime = {}
+        except yaml.YAMLError as err:
+            raise ValueError("invalid Team runtime configuration") from err
+        team = runtime.get("team") if isinstance(runtime, dict) else None
+        if isinstance(team, dict):
+            resource_name = team.get("resourceName", resource_name)
+    if not isinstance(resource_name, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", resource_name):
+        raise ValueError("registered Leader Team scope required")
+    return resource_name
+
+
 async def _prepare_manager_roster(ctx: Any) -> None:
     if not os.getenv("AGENTTEAMS_CONTROLLER_URL"):
         return
@@ -889,7 +910,7 @@ async def _prepare_manager_roster(ctx: Any) -> None:
     try:
         role = os.getenv("AGENTTEAMS_AGENT_ROLE", "manager")
         prepared = await asyncio.to_thread(common.roster, role, _controller_json,
-            **({"team": os.getenv("AGENTTEAMS_TEAM_NAME")} if role in {"leader", "team_leader"} else {}))
+            **({"team": _leader_team_resource_name()} if role in {"leader", "team_leader"} else {}))
     except (OSError, ValueError, KeyError):
         return
     roster = prepared.get("teams", [prepared])
@@ -1252,7 +1273,7 @@ async def _manager_report_context(ctx: Any) -> bool:
 
     try:
         if os.getenv("AGENTTEAMS_AGENT_ROLE") in {"leader", "team_leader"}:
-            team = await asyncio.to_thread(_controller_json, "teams/" + urllib.parse.quote(os.environ["AGENTTEAMS_TEAM_NAME"], safe=""))
+            team = await asyncio.to_thread(_controller_json, "teams/" + urllib.parse.quote(_leader_team_resource_name(), safe=""))
             admin = team.get("admin") or {}
             admin_id = admin.get("matrixUserID") or admin.get("matrixUserId")
             if not admin_id and admin.get("name") and own_id.startswith("@") and ":" in own_id:
