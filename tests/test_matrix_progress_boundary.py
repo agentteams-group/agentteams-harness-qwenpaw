@@ -1,9 +1,62 @@
 """Native outgoing progress is marked at its producer, not filtered heuristically."""
 import asyncio
+from importlib.util import find_spec
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
+
+import pytest
 
 from agentteams_matrix.channel import AgentTeamsMatrixChannel, _MATRIX_OWN_THREAD_ROOT_KEY
+
+
+@pytest.mark.skipif(not find_spec("group_matrix"), reason="shared group control protocol unavailable")
+@pytest.mark.parametrize("heartbeat", [False, True])
+def test_group_stop_awaits_the_native_stream_cleanup_before_acknowledging(monkeypatch, heartbeat):
+    from group_matrix import GroupRun
+    from agentteams_matrix.group_controls import stream
+    from agentteams_matrix.session_receipts import SessionReceiptMiddleware
+    from qwenpaw.runtime.heartbeat import _iter_with_heartbeat
+
+    async def run():
+        group = Mock()
+        stop = {"action": "stop", "event_id": "$stop"}
+        group.poll.return_value = []
+        monkeypatch.setattr(GroupRun, "start", Mock(return_value=group))
+        timeline = []
+        group.settle.side_effect = lambda _, status: timeline.append(status)
+        matrix = Mock()
+        matrix.message_cancel.side_effect = lambda _: timeline.append("cancelled")
+        identity = {"event_key": "original"}
+        turn = {"identity": identity}
+        messages = SimpleNamespace(matrix=matrix, turns={"original": turn})
+        channel = SimpleNamespace(_group_runs={}, _task_execution=SimpleNamespace(messages=messages))
+        payload = {"meta": {"room_id": "!team:test", "sender_id": "@human:test", "message_execution": identity}}
+        middleware = SessionReceiptMiddleware(SimpleNamespace(
+            request=SimpleNamespace(channel_meta=payload["meta"])))
+        middleware._message_turn = AsyncMock(return_value=(matrix, turn))
+
+        async def native():
+            try:
+                group.poll.return_value = [stop]
+                await asyncio.Event().wait()
+            finally:
+                await asyncio.sleep(0.05)
+                timeline.append("native closed")
+            yield "progress"
+
+        async def consume():
+            reply = middleware.on_reply(None, {}, native)
+            source = _iter_with_heartbeat(reply, 1) if heartbeat else reply
+            async for _ in stream(channel, payload, source, "message-run"):
+                pass
+
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.create_task(consume())
+        assert timeline == ["native closed", "cancelled", "stopped"]
+        assert not channel._group_runs
+        group.close.assert_called_once_with("stopped")
+
+    asyncio.run(run())
 
 
 def test_tool_thinking_and_placeholder_are_progress_but_business_text_is_not():
