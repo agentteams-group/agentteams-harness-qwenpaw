@@ -59,6 +59,44 @@ def test_group_stop_awaits_the_native_stream_cleanup_before_acknowledging(monkey
     asyncio.run(run())
 
 
+@pytest.mark.skipif(not find_spec("group_matrix"), reason="shared group control protocol unavailable")
+def test_task_stop_reports_a_blocker_after_native_cleanup(monkeypatch):
+    from group_matrix import GroupRun
+    from agentteams_matrix import group_controls
+
+    async def run():
+        group = Mock()
+        stop = {"action": "stop", "event_id": "$stop"}
+        group.poll.return_value = []
+        advertise = Mock(return_value=group)
+        monkeypatch.setattr(GroupRun, "start", advertise)
+        timeline = []
+        group.settle.side_effect = lambda _, status: timeline.append(status)
+        report = Mock(side_effect=lambda _: timeline.append("blocked") or True)
+        monkeypatch.setattr(group_controls, "report_task_stop", report)
+        task = {"task_id": "exec-test", "team_id": "team", "generation": 1}
+        channel = SimpleNamespace(_group_runs={}, _task_execution=SimpleNamespace(messages=Mock()))
+        payload = {"meta": {"room_id": "!task:test", "sender_id": "@leader:test", "task_execution": task}}
+
+        async def native():
+            try:
+                group.poll.return_value = [stop]
+                await asyncio.Event().wait()
+            finally:
+                timeline.append("native closed")
+            yield "progress"
+
+        async for _ in group_controls.stream(channel, payload, native(), "current-task"):
+            pass
+        assert timeline == ["native closed", "blocked", "stopped"]
+        assert not channel._group_runs
+        assert advertise.call_args.kwargs["task"] == task
+        report.assert_called_once_with(task)
+        group.close.assert_called_once_with("stopped")
+
+    asyncio.run(run())
+
+
 def test_tool_thinking_and_placeholder_are_progress_but_business_text_is_not():
     channel = AgentTeamsMatrixChannel.__new__(AgentTeamsMatrixChannel)
     channel._client = object()
