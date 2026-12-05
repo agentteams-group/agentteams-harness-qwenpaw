@@ -2,27 +2,55 @@
 
 import asyncio
 from importlib.util import find_spec
+import os
+from pathlib import Path
+import sys
 from types import SimpleNamespace
 
 from task_recovery import Recovery, RecoveryConflict
 
 
+def control_key(identity):
+    if "event_key" in identity:
+        return identity["event_key"]
+    return identity["team_id"], identity["task_id"], identity["generation"]
+
+
+def report_task_stop(identity):
+    common = Path(os.getenv("AGENTTEAMS_PLUGIN_DIR", "/opt/agentteams/plugins/teamharness")) / "mcp/common"
+    if str(common) not in sys.path:
+        sys.path.insert(0, str(common))
+    from task_cli import run
+    from task_receipt import task_receipt
+
+    task_id = identity["task_id"]
+    result = run({"action": "submit", "taskId": task_id, "team": identity["team_id"],
+                  "status": "BLOCKED", "summary": "An authorized operator stopped the current execution."})
+    return (task_receipt(result, task_id, "submit") is not None
+            and result["task"].get("resultStatus") == "BLOCKED")
+
+
 async def stream(channel, payload, native, message_run):
     meta = payload["meta"]
+    task = meta.get("task_execution")
     group = None
-    if find_spec("group_matrix"):
-        from group_matrix import GroupRun
+    if not find_spec("group_matrix"):
+        async for item in native:
+            yield item
+        return
+    from group_matrix import GroupRun
+    if not task:
         group = await asyncio.to_thread(GroupRun.start, "qwenpaw", meta["room_id"],
                                         meta.get("sender_id"), message_run)
-    if not group:
+    if not group and not task:
         async for item in native:
             yield item
         return
 
-    identity = meta["message_execution"]
-    key = identity["event_key"]
+    identity = task or meta["message_execution"]
+    key = control_key(identity)
     messages = channel._task_execution.messages
-    turn = messages.turns[key]
+    turn = {} if task else messages.turns[key]
     turn["group_reply_task"] = None
     pending = []
     producer = asyncio.current_task()
@@ -31,8 +59,19 @@ async def stream(channel, payload, native, message_run):
     status = "failed"
 
     async def watch():
-        nonlocal stop
+        nonlocal group, stop
         while not done.is_set():
+            if not group:
+                group = await asyncio.to_thread(GroupRun.start, "qwenpaw", meta["room_id"],
+                                                meta.get("sender_id"), message_run, task=task)
+                if group:
+                    channel._group_runs[key] = (group, pending)
+                else:
+                    try:
+                        await asyncio.wait_for(done.wait(), 2)
+                    except TimeoutError:
+                        pass
+                    continue
             for control in await asyncio.to_thread(group.poll):
                 if stop or done.is_set():
                     await asyncio.to_thread(group.settle, control, "rejected", "run_ending")
@@ -51,7 +90,8 @@ async def stream(channel, payload, native, message_run):
             except TimeoutError:
                 pass
 
-    channel._group_runs[key] = (group, pending)
+    if group:
+        channel._group_runs[key] = (group, pending)
     watcher = asyncio.create_task(watch())
     try:
         async for item in native:
@@ -60,6 +100,9 @@ async def stream(channel, payload, native, message_run):
         if stop:
             raise asyncio.CancelledError
         status = "completed"
+    except asyncio.CancelledError:
+        if not (task and stop):
+            raise
     finally:
         done.set()
         try:
@@ -68,16 +111,22 @@ async def stream(channel, payload, native, message_run):
             for control in pending:
                 await asyncio.to_thread(group.settle, control, "rejected", "run_ended")
             if stop:
-                await asyncio.to_thread(messages.matrix.message_cancel, identity)
+                if task:
+                    if not await asyncio.to_thread(report_task_stop, identity):
+                        await asyncio.to_thread(group.settle, stop, "rejected", "task_report_unconfirmed")
+                        raise RecoveryConflict("Interrupted Task report could not be confirmed")
+                else:
+                    await asyncio.to_thread(messages.matrix.message_cancel, identity)
                 await asyncio.to_thread(group.settle, stop, "stopped")
                 status = "stopped"
         finally:
-            del channel._group_runs[key]
-            await asyncio.to_thread(group.close, status)
+            channel._group_runs.pop(key, None)
+            if group:
+                await asyncio.to_thread(group.close, status)
 
 
 async def before_reasoning(channel, identity, ctx, agent):
-    state = channel._group_runs.get(identity["event_key"])
+    state = channel._group_runs.get(control_key(identity))
     if not state or not state[1]:
         return
     from agentscope.message import UserMsg

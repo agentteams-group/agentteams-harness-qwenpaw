@@ -779,7 +779,9 @@ class AgentTeamsMatrixChannel(BaseChannel):
     async def _stream_matrix_payload_native(self, payload: Any):
         meta = payload.get("meta", {}) if isinstance(payload, dict) else {}
         if meta.get("task_execution"):
-            async for item in self._stream_recovered_task(payload):
+            from .group_controls import stream
+            run_id = meta.get("org.agentteams.run_id") or _run_id(meta["room_id"], meta.get("event_id"), meta["task_execution"])
+            async for item in stream(self, payload, self._stream_recovered_task(payload), run_id):
                 yield item
             return
         room_id, run_id = meta.get("room_id"), meta.get("event_id")

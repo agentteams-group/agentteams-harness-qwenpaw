@@ -254,9 +254,13 @@ class SessionReceiptMiddleware(MiddlewareBase):
         return messages.matrix, turn
 
     async def on_reasoning(self, agent, input_kwargs, next_handler):
-        if (getattr(self.ctx.request, "channel_meta", {}) or {}).get("task_execution"):
+        identity = (getattr(self.ctx.request, "channel_meta", {}) or {}).get("task_execution")
+        if identity:
             channel = await self.ctx.workspace.channel_manager.get_channel("agentteams_matrix")
             await channel._task_execution.assignments.before_reasoning(self.ctx, agent)
+            if getattr(channel, "_group_runs", None):
+                from .group_controls import before_reasoning
+                await before_reasoning(channel, identity, self.ctx, agent)
         managed = await self._message_turn()
         if managed:
             matrix, turn = managed
