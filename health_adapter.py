@@ -68,7 +68,7 @@ def check(config):
     base = base.rstrip("/")
     if not base.endswith("/v1"):
         base += "/v1"
-    headers = {"Authorization": "Bearer " + key, "Content-Type": "application/json"}
+    headers = {"Authorization": "Bearer " + key, "Content-Type": "application/json", "X-OpenViking-Task": "health"}
     payload = {"model": model, "messages": [{"role": "user", "content": "Reply with one word: ok"}], "max_tokens": 256, "stream": False}
     suffix = "/chat/completions"
     if wire == "messages":

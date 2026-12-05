@@ -67,6 +67,7 @@ class HealthContractTests(unittest.TestCase):
         suffix = {'chat':'/chat/completions','responses':'/responses','messages':'/messages'}[adapter.WIRE]
         self.assertEqual(path, '/tenant/v1' + suffix)
         self.assertEqual(headers.get('Authorization'), 'Bearer fixture-key')
+        self.assertEqual({key.lower(): value for key, value in headers.items()}.get('x-openviking-task'), 'health')
         self.assertEqual(payload['model'], 'selected-model')
         self.assertNotIn('tools', payload)
         if adapter.WIRE == 'messages':
