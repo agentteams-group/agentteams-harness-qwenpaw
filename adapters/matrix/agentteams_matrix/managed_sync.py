@@ -9,6 +9,7 @@ from nio import (Event, MegolmEvent, RoomEncryptedAudio, RoomEncryptedFile, Room
                  RoomMessageNotice, RoomMessageText, RoomMessageVideo, RoomMessagesResponse, SyncResponse)
 
 from task_coordination import requires_room_history
+from runtime_control import GROUP_CONTROL_EVENT
 from task_recovery import RecoveryConflict
 from worker_matrix_history import backfill_round
 from worker_matrix_state import matrix_event_key
@@ -87,6 +88,15 @@ class ManagedNioSync:
 
         result = []
         for event in events:
+            raw = getattr(event, "source", {}) or {}
+            if raw.get("type") == GROUP_CONTROL_EVENT:
+                prepare_group = getattr(self.matrix, "prepare_group_input", None)
+                item = await asyncio.to_thread(prepare_group, room, self.client.user_id, raw) if prepare_group else None
+                if item:
+                    result.append(item)
+                if event.event_id == until:
+                    break
+                continue
             handler = self.handler(event)
             if not handler:
                 continue
@@ -269,6 +279,8 @@ class ManagedNioSync:
             async with self.lock:
                 snapshot = await asyncio.to_thread(self.matrix.load)
                 snapshot = await asyncio.to_thread(self.matrix.sync, snapshot, consumer, response.next_batch, timelines)
+        elif snapshot["state"].get("group_controls"):
+            snapshot = await asyncio.to_thread(self.matrix.recover_group_controls, snapshot)
         if any(room.get("gaps") for room in snapshot["state"]["rooms"].values()):
             failures = await backfill_round(self.matrix, self.fetch_page, self.inputs)
             for room, error in failures.items():
