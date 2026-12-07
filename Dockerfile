@@ -189,6 +189,7 @@ RUN /opt/venv/qwenpaw/bin/python /tmp/install-builtin-qwenpaw-plugins.py \
 COPY --from=public-cli /out/agt /usr/local/bin/agt
 COPY --from=agentteams manager/scripts/init/qwenpaw_manager_skill_sync.py /opt/agentteams/scripts/qwenpaw_manager_skill_sync.py
 COPY --chmod=755 scripts/qwenpaw-worker-entrypoint.sh /opt/agentteams/scripts/qwenpaw-worker-entrypoint.sh
+COPY scripts/agent-tools-path.sh /etc/profile.d/agent-tools-path.sh
 COPY --chmod=755 scripts/qwenpaw-teamharness-plugin-reload.sh /opt/agentteams/scripts/qwenpaw-teamharness-plugin-reload.sh
 COPY --from=shared . /opt/agentteams/scripts/lib/
 COPY telemetry/at_native_telemetry.py /opt/agentteams/scripts/lib/telemetry/at_native_telemetry.py
