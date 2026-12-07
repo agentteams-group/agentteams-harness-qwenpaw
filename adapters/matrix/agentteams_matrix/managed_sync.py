@@ -163,6 +163,8 @@ class ManagedNioSync:
         handler = self.handler(event)
         if handler and not await self.acl_denial(room, event.sender, event.source["content"].get("body", "")):
             async with self.messages.admission_lock:
+                if any(key in turn.get("direct_supplements", ()) for turn in self.messages.turns.values()):
+                    return  # The active native turn owns this pending source.
                 if await self.execution.supplement(room, event, key):
                     return
                 control = record["input"]["content"].get("com.agentteams.control")

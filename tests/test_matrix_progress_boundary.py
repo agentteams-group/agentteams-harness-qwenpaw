@@ -160,6 +160,28 @@ def test_direct_supplement_waits_for_the_current_tool_checkpoint():
     matrix.message_cancel.assert_not_called()
 
 
+def test_sync_does_not_reclaim_a_supplement_owned_by_the_native_turn():
+    from agentteams_matrix.managed_sync import ManagedNioSync
+
+    async def run():
+        runtime = ManagedNioSync.__new__(ManagedNioSync)
+        runtime.handler = Mock(return_value=AsyncMock())
+        runtime.acl_denial = AsyncMock(return_value=False)
+        runtime.execution = SimpleNamespace(supplement=AsyncMock(return_value=False))
+        runtime.messages = SimpleNamespace(
+            admission_lock=asyncio.Lock(), admit=AsyncMock(),
+            turns={"original": {"direct_supplements": {"supplement": {}}}},
+        )
+        room = "!dm:test"
+        raw = {"content": {"body": "Keep this request too"}}
+        event = SimpleNamespace(sender="@human:test", source=raw)
+        await runtime.dispatch_message("supplement", room, {"input": raw}, (room, event))
+        runtime.execution.supplement.assert_not_awaited()
+        runtime.messages.admit.assert_not_awaited()
+
+    asyncio.run(run())
+
+
 def test_tool_thinking_and_placeholder_are_progress_but_business_text_is_not():
     channel = AgentTeamsMatrixChannel.__new__(AgentTeamsMatrixChannel)
     channel._client = object()
