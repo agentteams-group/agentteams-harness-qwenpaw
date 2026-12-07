@@ -137,13 +137,19 @@ async def before_reasoning(channel, identity, ctx, agent):
     store = channel._workspace.session
     address = {"session_id": ref, "user_id": room, "channel": channel.channel}
     while pending:
-        control = pending.pop(0)
+        control = pending[0]
         key = control["key"]
-        text = control["body"]
+        text = (f"[Matrix {control['event_id']}]\nThis is a supplement to the current request. "
+                "Keep earlier requirements unless the user explicitly changes them and preserve completed work. "
+                "Address the original request and all applicable supplements in one final response.\n\n"
+                + control["body"])
         metadata = {"matrix_room_id": room, "matrix_event_id": control["event_id"]}
         message = UserMsg(control["sender"], text, id="matrix:" + key, metadata=metadata)
-        await agent.observe(message)
-        snapshot = {**agent.state_dict(), "mode_state": ctx.mode_state}
+        native = agent.state_dict()
+        if not any(row.get("id") == message.id for row in native["state"]["context"]):
+            await agent.observe(message)
+            native = agent.state_dict()
+        snapshot = {**native, "mode_state": ctx.mode_state}
         await store.save_session_state(**address, agent=SimpleNamespace(state_dict=lambda: snapshot))
         saved = await store.get_session_state_dict(**address, allow_not_exist=False)
         rows = saved["agent"]["state"]["context"]
@@ -154,3 +160,4 @@ async def before_reasoning(channel, identity, ctx, agent):
         view = await asyncio.to_thread(group.ledger.native_input, key)
         await asyncio.to_thread(group.ledger.native_committed, key, view, ref, Recovery.digest(saved))
         await asyncio.to_thread(group.settle, control, "accepted")
+        pending.pop(0)

@@ -97,6 +97,39 @@ def test_task_stop_reports_a_blocker_after_native_cleanup(monkeypatch):
     asyncio.run(run())
 
 
+def test_group_supplements_keep_both_event_ids_and_the_current_request():
+    from agentteams_matrix.group_controls import before_reasoning
+
+    async def run():
+        controls = [{'key': key, 'event_id': '$' + key, 'body': 'same text', 'sender': '@human:test'}
+                    for key in ('one', 'two')]
+        group = Mock(scope={'room': '!team:test'})
+        context = []
+        async def observe(message):
+            context.append(message.model_dump(mode='json'))
+        agent = SimpleNamespace(observe=observe, state_dict=lambda: {'state': {'context': context}})
+        store = SimpleNamespace(save_session_state=AsyncMock(),
+                                get_session_state_dict=AsyncMock(return_value={'agent': agent.state_dict()}))
+        channel = SimpleNamespace(channel='agentteams_matrix', _workspace=SimpleNamespace(session=store),
+                                  _group_runs={'active': (group, list(controls))})
+        ctx = SimpleNamespace(session_id='native-session', mode_state=None)
+        store.save_session_state.side_effect = OSError('snapshot failed')
+        with pytest.raises(OSError, match='snapshot failed'):
+            await before_reasoning(channel, {'event_key': 'active'}, ctx, agent)
+        group.settle.assert_not_called()
+        store.save_session_state.side_effect = None
+        await before_reasoning(channel, {'event_key': 'active'}, ctx, agent)
+        assert [row['metadata']['matrix_event_id'] for row in context] == ['$one', '$two']
+        assert [row['id'] for row in context] == ['matrix:one', 'matrix:two']
+        for row in context:
+            prompt = row['content'][0]['text']
+            assert 'Keep earlier requirements' in prompt and 'one final response' in prompt
+            assert prompt.endswith('same text')
+        assert [call.args for call in group.settle.call_args_list] == [(control, 'accepted') for control in controls]
+
+    asyncio.run(run())
+
+
 def test_tool_thinking_and_placeholder_are_progress_but_business_text_is_not():
     channel = AgentTeamsMatrixChannel.__new__(AgentTeamsMatrixChannel)
     channel._client = object()

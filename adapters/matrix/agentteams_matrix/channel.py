@@ -695,8 +695,8 @@ class AgentTeamsMatrixChannel(BaseChannel):
             ))
             payload["content_parts"] = [TextContent(
                 type=ContentType.TEXT,
-                text="你在执行中收到了用户补充。请结合已有对话、已完成的操作和工具结果调整后继续，"
-                     "不要重复已完成的操作。以下依次是原请求和执行期间的补充信息：",
+                text="你在执行中收到了用户补充。除非用户明确修改要求，否则保留原有要求和已完成工作的结果。"
+                     "继续执行，把原请求和补充要求的结果写进同一条最终回复。以下依次是原请求和补充信息：",
             ), *inputs]
         # The caller enqueues the original supplementary payload exactly once,
         # after native cleanup. No /stop command clears the message queue.
