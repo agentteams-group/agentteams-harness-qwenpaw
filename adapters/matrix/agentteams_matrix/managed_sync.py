@@ -221,13 +221,24 @@ class ManagedNioSync:
                         log.warning("Ordinary Matrix work pending in %s: %s", room, type(error).__name__)
                     self.waiting.pop(key, None)
                     continue
+                if record["intent"] == "control" and not waiting:
+                    room = record["room_id"]
+                    source = record["input"]
+                    control = source["content"].get("com.agentteams.control")
+                    run = getattr(self.channel, "_direct_runs", {}).get(room)
+                    if (room in self.client.rooms and run and not run[2].done()
+                            and isinstance(control, dict) and control.get("action") == "stop"
+                            and control.get("agent_id") == self.client.user_id
+                            and control.get("run_id") == run[0] and source["sender"] == run[1]):
+                        event = Event.parse_event({**source, "room_id": room, "event_id": record["event_id"]})
+                        waiting = room, event
             if not waiting:
                 continue
             room, event = waiting
             if (snapshot["state"]["rooms"].get(room, {}).get("gaps")
                     and (record is None or await asyncio.to_thread(requires_room_history, record, self.client.user_id))):
                 continue
-            del self.waiting[key]
+            self.waiting.pop(key, None)
             await self.handler(event)(self.client.rooms[room], event, input_key=key)
 
     async def poll(self):

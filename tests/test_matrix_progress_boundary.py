@@ -182,6 +182,35 @@ def test_sync_does_not_reclaim_a_supplement_owned_by_the_native_turn():
     asyncio.run(run())
 
 
+def test_sync_resumes_a_retained_stop_only_for_the_matching_run(monkeypatch):
+    from agentteams_matrix import managed_sync
+
+    async def run():
+        room, sender, worker = "!dm:test", "@human:test", "@worker:test"
+        runtime = managed_sync.ManagedNioSync.__new__(managed_sync.ManagedNioSync)
+        runtime.waiting, runtime.assignments = {}, None
+        runtime.messages, runtime.matrix = Mock(), Mock()
+        runtime.client = SimpleNamespace(rooms={room: object()}, user_id=worker)
+        runtime.channel = SimpleNamespace(_direct_runs={room: ("$original", sender, Mock(done=lambda: False))})
+        handler = AsyncMock()
+        runtime.handler = Mock(return_value=handler)
+        control = {"action": "stop", "agent_id": worker, "run_id": "$other"}
+        source = {"sender": sender, "content": {"com.agentteams.control": control}}
+        runtime.matrix.input.return_value = {"intent": "control", "room_id": room,
+            "event_id": "$stop", "input": source}
+        event = object()
+        monkeypatch.setattr(managed_sync.Event, "parse_event", Mock(return_value=event))
+        snapshot = {"state": {"pending": ["stop-key"], "rooms": {}}}
+
+        await runtime.dispatch(snapshot)
+        handler.assert_not_awaited()
+        control["run_id"] = "$original"
+        await runtime.dispatch(snapshot)
+        handler.assert_awaited_once_with(runtime.client.rooms[room], event, input_key="stop-key")
+
+    asyncio.run(run())
+
+
 def test_tool_thinking_and_placeholder_are_progress_but_business_text_is_not():
     channel = AgentTeamsMatrixChannel.__new__(AgentTeamsMatrixChannel)
     channel._client = object()
