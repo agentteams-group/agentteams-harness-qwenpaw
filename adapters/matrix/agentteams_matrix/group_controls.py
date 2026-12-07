@@ -1,4 +1,4 @@
-"""Route a group-chat supplement through QwenPaw's active session writer."""
+"""Route Matrix supplements through QwenPaw's active session writer."""
 
 import asyncio
 from importlib.util import find_spec
@@ -129,35 +129,38 @@ async def before_reasoning(channel, identity, ctx, agent):
     state = channel._group_runs.get(control_key(identity))
     if not state or not state[1]:
         return
+    group, pending = state
+    while pending:
+        control = pending[0]
+        await persist_supplement(channel, ctx, agent, group.ledger, group.scope["room"], control)
+        await asyncio.to_thread(group.settle, control, "accepted")
+        pending.pop(0)
+
+
+async def persist_supplement(channel, ctx, agent, matrix, room, control):
     from agentscope.message import UserMsg
 
-    group, pending = state
-    room = group.scope["room"]
     ref = ctx.session_id
     store = channel._workspace.session
     address = {"session_id": ref, "user_id": room, "channel": channel.channel}
-    while pending:
-        control = pending[0]
-        key = control["key"]
-        text = (f"[Matrix {control['event_id']}]\nThis is a supplement to the current request. "
-                "Keep earlier requirements unless the user explicitly changes them and preserve completed work. "
-                "Address the original request and all applicable supplements in one final response.\n\n"
-                + control["body"])
-        metadata = {"matrix_room_id": room, "matrix_event_id": control["event_id"]}
-        message = UserMsg(control["sender"], text, id="matrix:" + key, metadata=metadata)
+    key = control["key"]
+    text = (f"[Matrix {control['event_id']}]\nThis is a supplement to the current request. "
+            "Keep earlier requirements unless the user explicitly changes them and preserve completed work. "
+            "Address the original request and all applicable supplements in one final response.\n\n"
+            + control["body"])
+    metadata = {"matrix_room_id": room, "matrix_event_id": control["event_id"]}
+    message = UserMsg(control["sender"], text, id="matrix:" + key, metadata=metadata)
+    native = agent.state_dict()
+    if not any(row.get("id") == message.id for row in native["state"]["context"]):
+        await agent.observe(message)
         native = agent.state_dict()
-        if not any(row.get("id") == message.id for row in native["state"]["context"]):
-            await agent.observe(message)
-            native = agent.state_dict()
-        snapshot = {**native, "mode_state": ctx.mode_state}
-        await store.save_session_state(**address, agent=SimpleNamespace(state_dict=lambda: snapshot))
-        saved = await store.get_session_state_dict(**address, allow_not_exist=False)
-        rows = saved["agent"]["state"]["context"]
-        matches = [row for row in rows if row.get("id") == message.id]
-        if (len(matches) != 1 or matches[0].get("metadata") != metadata
-                or [part.get("text") for part in matches[0]["content"]] != [text]):
-            raise RecoveryConflict("QwenPaw did not retain the group supplement")
-        view = await asyncio.to_thread(group.ledger.native_input, key)
-        await asyncio.to_thread(group.ledger.native_committed, key, view, ref, Recovery.digest(saved))
-        await asyncio.to_thread(group.settle, control, "accepted")
-        pending.pop(0)
+    snapshot = {**native, "mode_state": ctx.mode_state}
+    await store.save_session_state(**address, agent=SimpleNamespace(state_dict=lambda: snapshot))
+    saved = await store.get_session_state_dict(**address, allow_not_exist=False)
+    rows = saved["agent"]["state"]["context"]
+    matches = [row for row in rows if row.get("id") == message.id]
+    if (len(matches) != 1 or matches[0].get("metadata") != metadata
+            or [part.get("text") for part in matches[0]["content"]] != [text]):
+        raise RecoveryConflict("QwenPaw did not retain the Matrix supplement")
+    view = await asyncio.to_thread(matrix.native_input, key)
+    await asyncio.to_thread(matrix.native_committed, key, view, ref, Recovery.digest(saved))

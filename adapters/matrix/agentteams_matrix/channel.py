@@ -679,7 +679,14 @@ class AgentTeamsMatrixChannel(BaseChannel):
                 key = current["identity"]["event_key"]
                 view = await asyncio.to_thread(messages.matrix.message, key)
                 if action == "steer" and view["recovery"] == "verify":
-                    await self._send_plain_text(room_id, "当前工具操作的结果仍待核验，已保留原执行。")
+                    # Let the active tool settle before writing this input into
+                    # its session. The ordinary pending ledger retains B.
+                    supplement_key = meta["shared_input_keys"][0]
+                    current.setdefault("direct_supplements", {}).setdefault(supplement_key, {
+                        "key": supplement_key, "event_id": meta["event_id"],
+                        "sender": sender_id, "body": text,
+                    })
+                    meta["direct_supplement_queued"] = True
                     return True
                 await asyncio.to_thread(messages.matrix.message_cancel, current["identity"])
         if not run[2].cancelling():
@@ -3398,7 +3405,7 @@ class AgentTeamsMatrixChannel(BaseChannel):
                 if await self._task_execution.supplement(room_id, event, key):
                     return
             if await self._handle_direct_control(payload, event):
-                if turn:
+                if turn and not payload["meta"].get("direct_supplement_queued"):
                     await asyncio.to_thread(self._task_execution.matrix.message_cancel, turn["identity"])
                 return
             self._enqueue_matrix_input(payload, turn)

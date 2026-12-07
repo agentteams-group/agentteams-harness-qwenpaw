@@ -88,6 +88,26 @@ class MessageExecution:
         # pending. Its Controller-stored native receipt identifies the Task;
         # finish canonical delivery instead of sampling another chat turn.
         native_ref = (claim["input"].get("native_commit") or {}).get("native_ref", "")
+        control = (claim["input"].get("input") or {}).get("content", {}).get("com.agentteams.control")
+        if isinstance(control, dict) and control.get("action") == "steer" and control.get("run_id"):
+            from runtime_control import retire_native_supplement
+            from worker_matrix_state import matrix_event_key
+
+            room, event_id = claim["input"]["room_id"], claim["input"]["event_id"]
+            original = matrix_event_key(room, control["run_id"])
+            if native_ref.startswith("matrix:message:" + original + ":"):
+                saved = await self.native_state(native_ref, room)
+                if not any(row.get("id") == "matrix:" + key
+                           and row.get("metadata") == {"matrix_room_id": room, "matrix_event_id": event_id}
+                           for row in (saved or {}).get("agent", {}).get("state", {}).get("context", [])):
+                    raise RecoveryConflict("The original native session no longer retains the supplement")
+                view = await asyncio.to_thread(self.matrix.native_input, key)
+                digest = Recovery.digest(saved)
+                if not self.matrix.native_current(view, native_ref, digest):
+                    await asyncio.to_thread(self.matrix.native_committed, key, view, native_ref, digest)
+                await asyncio.to_thread(retire_native_supplement, self.matrix, key)
+                await self.channel._session_receipts.submit(room, [event_id])
+                return None
         if native_ref.startswith("matrix:task:"):
             snapshot = await asyncio.to_thread(self.execution.recovery.discover, include_waiting=True)
             for entry in snapshot["tasks"]:

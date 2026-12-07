@@ -130,6 +130,36 @@ def test_group_supplements_keep_both_event_ids_and_the_current_request():
     asyncio.run(run())
 
 
+def test_direct_supplement_waits_for_the_current_tool_checkpoint():
+    from nio import JoinedMembersResponse
+    from worker_matrix_state import matrix_event_key
+
+    room, sender, worker = "!dm:test", "@human:test", "@worker:test"
+    original = {"identity": {"event_key": matrix_event_key(room, "$original")}}
+    matrix = Mock()
+    matrix.message.return_value = {"recovery": "verify"}
+    channel = AgentTeamsMatrixChannel.__new__(AgentTeamsMatrixChannel)
+    channel._user_id = worker
+    channel._direct_runs = {room: ("$original", sender, Mock(done=lambda: False), [], [])}
+    channel._extract_query_from_payload = lambda _: "Keep this request too"
+    channel._access_control_gate = AsyncMock(return_value=False)
+    channel._send_plain_text = AsyncMock()
+    channel._client = SimpleNamespace(joined_members=AsyncMock(
+        return_value=JoinedMembersResponse.from_dict({"joined": {worker: {}, sender: {}}}, room)))
+    channel._managed_sync = SimpleNamespace(messages=SimpleNamespace(
+        matrix=matrix, turns={original["identity"]["event_key"]: original}))
+    event = SimpleNamespace(source={"content": {"com.agentteams.control": {
+        "action": "steer", "run_id": "$original", "agent_id": worker,
+    }}})
+    payload = {"meta": {"room_id": room, "sender_id": sender, "is_dm": True,
+                        "event_id": "$supplement", "shared_input_keys": ["supplement-key"]}}
+
+    assert asyncio.run(channel._handle_direct_control(payload, event)) is True
+    assert payload["meta"]["direct_supplement_queued"]
+    assert original["direct_supplements"]["supplement-key"]["event_id"] == "$supplement"
+    matrix.message_cancel.assert_not_called()
+
+
 def test_tool_thinking_and_placeholder_are_progress_but_business_text_is_not():
     channel = AgentTeamsMatrixChannel.__new__(AgentTeamsMatrixChannel)
     channel._client = object()
