@@ -614,7 +614,7 @@ class AgentTeamsMatrixChannel(BaseChannel):
                 DIRECT_EXECUTION_KEY: {
                     "run_id": run_id, "status": status,
                     "capabilities": ["stop", "steer"],
-                    "steering_mode": "restart",
+                    "steering_mode": "native" if self._managed_sync and self._managed_sync.messages else "restart",
                     **({"message_id": message_id} if message_id else {}),
                 },
             })
@@ -676,11 +676,9 @@ class AgentTeamsMatrixChannel(BaseChannel):
             messages = self._managed_sync.messages
             current = messages.turns.get(matrix_event_key(room_id, run[0]))
             if current:
-                key = current["identity"]["event_key"]
-                view = await asyncio.to_thread(messages.matrix.message, key)
-                if action == "steer" and view["recovery"] == "verify":
-                    # Let the active tool settle before writing this input into
-                    # its session. The ordinary pending ledger retains B.
+                if action == "steer":
+                    # Apply the pending input at the next native reasoning
+                    # boundary, after any tool result has been recorded.
                     supplement_key = meta["shared_input_keys"][0]
                     current.setdefault("direct_supplements", {}).setdefault(supplement_key, {
                         "key": supplement_key, "event_id": meta["event_id"],

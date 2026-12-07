@@ -89,7 +89,8 @@ class MessageExecution:
         # finish canonical delivery instead of sampling another chat turn.
         native_ref = (claim["input"].get("native_commit") or {}).get("native_ref", "")
         control = (claim["input"].get("input") or {}).get("content", {}).get("com.agentteams.control")
-        if isinstance(control, dict) and control.get("action") == "steer" and control.get("run_id"):
+        if (isinstance(control, dict) and control.get("action") == "steer"
+                and isinstance(control.get("run_id"), str) and control["run_id"]):
             from runtime_control import retire_native_supplement
             from worker_matrix_state import matrix_event_key
 

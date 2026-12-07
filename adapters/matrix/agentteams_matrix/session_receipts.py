@@ -281,7 +281,8 @@ class SessionReceiptMiddleware(MiddlewareBase):
                     try:
                         await persist_supplement(channel, self.ctx, agent, matrix, turn["room"], control)
                     except Exception:
-                        receipts.remove(entry)
+                        if entry in receipts:
+                            receipts.remove(entry)
                         raise
                     await asyncio.to_thread(retire_native_supplement, matrix, key)
                     await channel._session_receipts.submit(turn["room"], [control["event_id"]], receipts)
