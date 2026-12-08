@@ -751,6 +751,29 @@ def test_migrate_legacy_copaw_state_recovers_existing_qwenpaw_dir(tmp_path: Path
     assert len(calls) == 2
 
 
+def test_rebase_workspace_metadata_from_unprotected_qwenpaw(tmp_path: Path) -> None:
+    cfg = _config(tmp_path)
+    worker = Worker(cfg)
+    workspace = cfg.default_workspace_dir
+    workspace.mkdir(parents=True)
+    old_path = f"/root/agentteams-fs/agents/{cfg.worker_name}/.qwenpaw/workspaces/default"
+    external_path = "/mnt/custom/workspace"
+    agent = workspace / "agent.json"
+    config = cfg.qwenpaw_working_dir / "config.json"
+    agent.write_text(json.dumps({"workspace_dir": old_path}), encoding="utf-8")
+    config.write_text(json.dumps({"agents": {"profiles": {
+        "default": {"workspace_dir": old_path},
+        "external": {"workspace_dir": external_path},
+    }}}), encoding="utf-8")
+
+    worker._rebase_migrated_workspace_paths(cfg.qwenpaw_working_dir)
+
+    assert json.loads(agent.read_text(encoding="utf-8"))["workspace_dir"] == str(workspace)
+    profiles = json.loads(config.read_text(encoding="utf-8"))["agents"]["profiles"]
+    assert profiles["default"]["workspace_dir"] == str(workspace)
+    assert profiles["external"]["workspace_dir"] == external_path
+
+
 def test_migrate_legacy_copaw_working_dir_noop_without_legacy(tmp_path: Path) -> None:
     cfg = _config(tmp_path)
     worker = Worker(cfg)

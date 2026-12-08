@@ -187,6 +187,8 @@ class Worker:
 
         try:
             stage_started = self._log_worker_stage_begin("prepare_qwenpaw_runtime")
+            if os.environ.get("AGENTTEAMS_QWENPAW_PROMPT_ORIGIN_SIGNER"):
+                self._rebase_migrated_workspace_paths(self.config.qwenpaw_working_dir)
             self._link_workspace_shared()
         except Exception as exc:
             self._log_worker_stage_failed("prepare_qwenpaw_runtime", stage_started, exc)
@@ -448,11 +450,17 @@ class Worker:
         return secret_dir.resolve()
 
     def _rebase_migrated_workspace_paths(self, target_dir: Path) -> None:
-        """Point migrated CoPaw workspace metadata at the active QwenPaw tree."""
+        """Point workspace metadata from the previous install at the active tree."""
+        old_qwenpaw_workspaces = f"/root/agentteams-fs/agents/{self.config.worker_name}/.qwenpaw/workspaces"
 
         def rebase(value: object) -> object:
             if not isinstance(value, str):
                 return value
+            if value == old_qwenpaw_workspaces:
+                return str(target_dir / "workspaces")
+            if value.startswith(old_qwenpaw_workspaces + "/"):
+                relative = value.removeprefix(old_qwenpaw_workspaces + "/")
+                return str(target_dir / "workspaces" / relative)
             marker = "/.copaw/workspaces/"
             if marker in value:
                 relative = value.split(marker, 1)[1]
