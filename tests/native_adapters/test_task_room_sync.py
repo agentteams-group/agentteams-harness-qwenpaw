@@ -18,7 +18,7 @@ async def test_task_room_supplement_does_not_wait_for_chat_history(binding, deli
     }))
     sync.dispatch_message = AsyncMock()
     with patch("task_coordination.controller_json", return_value=binding) as authority:
-        await sync.dispatch({"state": {"pending": ["input"], "rooms": {"!task:test": {"gaps": ["older"]}}}})
+        await sync.dispatch({"state": {"pending": ["input"], "rooms": {"!task:test": {"gaps": ["older"], "backfill": {"older": {"from_token": "page"}}}}}})
     authority.assert_called_once_with("tasks/room-context?roomId=%21task%3Atest")
     assert sync.dispatch_message.await_count == int(delivered)
 

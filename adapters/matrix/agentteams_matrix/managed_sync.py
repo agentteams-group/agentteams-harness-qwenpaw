@@ -4,15 +4,16 @@ import hashlib
 import json
 import logging
 import os
+from urllib.parse import urlencode
 
-from nio import (Event, MegolmEvent, RoomEncryptedAudio, RoomEncryptedFile, RoomEncryptedImage,
+from nio import (Event, JoinResponse, MegolmEvent, RoomEncryptedAudio, RoomEncryptedFile, RoomEncryptedImage,
                  RoomEncryptedVideo, RoomContextResponse, RoomMessageAudio, RoomMessageFile, RoomMessageImage,
                  RoomMessageNotice, RoomMessageText, RoomMessageVideo, RoomMessagesResponse, SyncResponse)
 
 from task_coordination import requires_room_history
 from runtime_control import GROUP_CONTROL_EVENT
 from task_recovery import RecoveryConflict
-from worker_matrix_history import backfill_round
+from worker_matrix_history import backfill_round, history_blocking, history_incomplete
 from worker_matrix_state import matrix_event_key
 
 log = logging.getLogger(__name__)
@@ -31,6 +32,9 @@ class ManagedNioSync:
         # Typed events await their batch/page commit and any prior room gap.
         self.waiting = {}
         self.assignments = getattr(execution, "assignments", None)
+        self.pending_invites = {}
+        self.invites_discovered = False
+        self.invite_discovery_after = 0
         self.prompt_inputs = None
         from qwenpaw_worker.prompt_origin import SIGNER_ENV
         if os.getenv(SIGNER_ENV):
@@ -138,8 +142,8 @@ class ManagedNioSync:
                 break
         return result
 
-    async def fetch_page(self, room, token):
-        response = await self.client.room_messages(room, start=token)
+    async def fetch_page(self, room, token, limit=50):
+        response = await self.client.room_messages(room, start=token, limit=limit)
         if not isinstance(response, RoomMessagesResponse):
             raise RecoveryConflict("Matrix history request failed: " + type(response).__name__)
         if response.room_id != room or response.start != token:
@@ -187,7 +191,7 @@ class ManagedNioSync:
                 history.append({"sender": event.sender, "event_id": event.event_id, "body": event.body})
         return "Earlier messages in this room:\n" + json.dumps(history, ensure_ascii=False) if history else ""
 
-    async def dispatch_message(self, key, room, record, waiting):
+    async def dispatch_message(self, key, room, record, waiting, *, history_degraded=False):
         # The typed event is optional. A replacement reconstructs
         # the accepted input from durable decoded bytes.
         promoted = record.get("promoted_for")
@@ -202,6 +206,11 @@ class ManagedNioSync:
             async with self.messages.admission_lock:
                 if any(key in turn.get("direct_supplements", ()) for turn in self.messages.turns.values()):
                     return  # The active native turn owns this pending source.
+                if ((record.get("execution") or {}).get("checkpoint") or {}).get("delivery") == "pending":
+                    # Ask the Controller to confirm delivery-only recovery. Never steer
+                    # or re-enter inference on behalf of an already saved answer.
+                    await self.messages.admit_delivery(key)
+                    return
                 if not promoted and await self.execution.supplement(room, event, key):
                     if self.prompt_inputs:
                         from qwenpaw_worker.prompt_origin import revoke
@@ -222,7 +231,8 @@ class ManagedNioSync:
                             if source:
                                 from qwenpaw_worker.prompt_origin import offer
                                 turn["prompt_origin_permit"] = offer(room, source, event.sender)
-                        if turn["rebuild"] and await asyncio.to_thread(requires_room_history, record, self.client.user_id):
+                        if (turn["rebuild"] and not history_degraded
+                                and await asyncio.to_thread(requires_room_history, record, self.client.user_id)):
                             turn["history"] = await self.room_context(record)
                         await handler(self.client.rooms[room], event, input_key=key, turn=turn)
 
@@ -232,63 +242,125 @@ class ManagedNioSync:
             self.assignments.notified.intersection_update(snapshot["state"]["pending"])
         for key in snapshot["state"]["pending"]:
             waiting = self.waiting.get(key)
+            room = waiting[0] if waiting else None
             record = None
-            if self.messages:
-                record = await asyncio.to_thread(self.matrix.input, key)
-                if not record:
-                    raise RecoveryConflict("Shared pending input is unavailable")
-                if record["intent"] == "task_notification":
+            try:
+                if self.messages:
+                    record = await asyncio.to_thread(self.matrix.input, key)
+                    if not record:
+                        raise RecoveryConflict("Shared pending input is unavailable")
                     room = record["room_id"]
-                    commit = record.get("native_commit") or {}
-                    if (key in self.assignments.notified or room not in self.client.rooms
-                            or (snapshot["state"]["rooms"].get(room, {}).get("gaps")
-                                and await asyncio.to_thread(requires_room_history, record, self.client.user_id))):
-                        continue
-                    if commit and commit["start"] == snapshot["state"]["active_start"]:
-                        await self.assignments.acknowledge(room, record["event_id"])
-                        self.waiting.pop(key, None)
-                        continue
-                    event = waiting[1] if waiting else Event.parse_event({
-                        **record["input"], "room_id": room, "event_id": record["event_id"]})
-                    try:
-                        await self.channel._on_room_event(self.client.rooms[room], event, input_key=key)
-                    except Exception as error:
-                        log.warning("Task notification pending in %s: %s", room, type(error).__name__)
+                if room in deferred_rooms:
                     continue
-                if record["intent"] == "message":
-                    room = record["room_id"]
-                    if (room not in self.client.rooms or room in deferred_rooms
-                            or (snapshot["state"]["rooms"].get(room, {}).get("gaps")
-                                and await asyncio.to_thread(requires_room_history, record, self.client.user_id))):
-                        continue
-                    try:
-                        await self.dispatch_message(key, room, record, waiting)
-                    except Exception as error:
-                        # A failed room history fetch or pending delivery must
-                        # not starve other rooms in the same Worker.
-                        deferred_rooms.add(room)
-                        log.warning("Ordinary Matrix work pending in %s: %s", room, type(error).__name__)
+                await self.dispatch_input(snapshot, key, record, waiting)
+            except Exception as error:
+                # An unavailable row/room (including authority lookup and Task
+                # receipt errors) must not abort dispatch for other rooms.
+                # An already saved delivery is independent of later inference.
+                # Otherwise preserve ordering until this room has degraded.
+                checkpoint = ((record or {}).get("execution") or {}).get("checkpoint") or {}
+                if (room is not None and checkpoint.get("delivery") != "pending"
+                        and not history_incomplete(snapshot, room)):
+                    deferred_rooms.add(room)
+                log.warning("Matrix work pending for %s in %s: %s", key, room, type(error).__name__)
+
+    async def dispatch_input(self, snapshot, key, record, waiting):
+        if record:
+            room = record["room_id"]
+            if room not in self.client.rooms:
+                return
+            if record["intent"] == "task_notification":
+                if key in self.assignments.notified:
+                    return
+                commit = record.get("native_commit") or {}
+                if commit and commit["start"] == snapshot["state"]["active_start"]:
+                    await self.assignments.acknowledge(room, record["event_id"])
                     self.waiting.pop(key, None)
-                    continue
-                if record["intent"] == "control" and not waiting:
-                    room = record["room_id"]
-                    source = record["input"]
-                    control = source["content"].get("com.agentteams.control")
-                    run = getattr(self.channel, "_direct_runs", {}).get(room)
-                    if (room in self.client.rooms and run and not run[2].done()
-                            and isinstance(control, dict) and control.get("action") == "stop"
-                            and control.get("agent_id") == self.client.user_id
-                            and control.get("run_id") == run[0] and source["sender"] == run[1]):
-                        event = Event.parse_event({**source, "room_id": room, "event_id": record["event_id"]})
-                        waiting = room, event
-            if not waiting:
-                continue
-            room, event = waiting
-            if (snapshot["state"]["rooms"].get(room, {}).get("gaps")
-                    and (record is None or await asyncio.to_thread(requires_room_history, record, self.client.user_id))):
-                continue
-            self.waiting.pop(key, None)
-            await self.handler(event)(self.client.rooms[room], event, input_key=key)
+                    return
+                if (history_blocking(snapshot, room, record)
+                        and await asyncio.to_thread(requires_room_history, record, self.client.user_id)):
+                    return
+                event = waiting[1] if waiting else Event.parse_event({
+                    **record["input"], "room_id": room, "event_id": record["event_id"]})
+                await self.channel._on_room_event(self.client.rooms[room], event, input_key=key)
+                return
+            if record["intent"] == "message":
+                if (history_blocking(snapshot, room, record)
+                        and await asyncio.to_thread(requires_room_history, record, self.client.user_id)):
+                    return
+                # An optional room_context fetch must not recreate a released history gate.
+                await self.dispatch_message(key, room, record, waiting,
+                                            history_degraded=history_incomplete(snapshot, room))
+                self.waiting.pop(key, None)
+                return
+            if record["intent"] == "control" and not waiting:
+                source = record["input"]
+                control = source["content"].get("com.agentteams.control")
+                run = getattr(self.channel, "_direct_runs", {}).get(room)
+                if (run and not run[2].done() and isinstance(control, dict) and control.get("action") == "stop"
+                        and control.get("agent_id") == self.client.user_id
+                        and control.get("run_id") == run[0] and source["sender"] == run[1]):
+                    event = Event.parse_event({**source, "room_id": room, "event_id": record["event_id"]})
+                    waiting = room, event
+        if not waiting:
+            return
+        room, event = waiting
+        if (history_blocking(snapshot, room, record)
+                and (record is None or await asyncio.to_thread(requires_room_history, record, self.client.user_id))):
+            return
+        handler = self.handler(event)
+        if handler:
+            await handler(self.client.rooms[room], event, input_key=key)
+        self.waiting.pop(key, None)
+
+    def observe_invites(self, rooms):
+        for room in rooms:
+            if room.startswith("!"):
+                self.pending_invites.setdefault(room, (0, 0))
+
+    async def discover_invites(self, consumer):
+        # A process can die after committing an invitation's sync cursor. A
+        # filtered, no-since discovery recovers outstanding invitations
+        # without adopting that request's next_batch or dispatching its history.
+        loop = asyncio.get_running_loop()
+        if not consumer["token"] or self.invites_discovered or loop.time() < self.invite_discovery_after:
+            return
+        self.invite_discovery_after = loop.time() + 30
+        filt = {"presence": {"limit": 0}, "account_data": {"limit": 0},
+                "room": {"timeline": {"limit": 0}, "state": {"limit": 0},
+                         "account_data": {"limit": 0}, "ephemeral": {"limit": 0}}}
+        path = "/_matrix/client/v3/sync?" + urlencode({"timeout": 0, "filter": json.dumps(filt)})
+        try:
+            response = await self.client.send("GET", path, headers={
+                "Authorization": "Bearer " + self.client.access_token}, timeout=5)
+            async with response:
+                response.raise_for_status()
+                body = await response.json()
+            rooms = body.get("rooms", {}).get("invite", {})
+            if not isinstance(rooms, dict):
+                raise ValueError("Matrix invite discovery returned invalid rooms")
+            self.observe_invites(rooms)
+            self.invites_discovered = True
+        except Exception as error:
+            log.warning("Matrix invite discovery pending: %s", type(error).__name__)
+
+    async def retry_invites(self):
+        loop = asyncio.get_running_loop()
+
+        async def join(room, attempts):
+            try:
+                response = await asyncio.wait_for(self.client.join(room), timeout=5)
+                if not isinstance(response, JoinResponse) or response.room_id != room:
+                    raise RecoveryConflict("Matrix join not confirmed: " + type(response).__name__)
+                self.pending_invites.pop(room, None)
+            except Exception as error:
+                delay = min(60, 5 * 2 ** min(attempts, 4))
+                self.pending_invites[room] = (loop.time() + delay, attempts + 1)
+                log.warning("Matrix invitation pending in %s: %s", room, type(error).__name__)
+
+        due = [(room, attempts) for room, (deadline, attempts) in sorted(
+            self.pending_invites.items(), key=lambda entry: entry[1][0]) if deadline <= loop.time()]
+        await asyncio.gather(*(join(room, attempts) for room, attempts in due[:4]))
 
     async def poll(self):
         snapshot = await asyncio.to_thread(self.matrix.load)
@@ -307,6 +379,13 @@ class ManagedNioSync:
                 self.client.access_token = self.channel.access_token = ""
                 return False
             raise RecoveryConflict("Matrix sync failed: " + type(response).__name__)
+        # Invitations belong to authenticated membership, not the durable
+        # message dispatch result. Observe and retry before preparing a batch.
+        await self.discover_invites(consumer)
+        self.observe_invites(response.rooms.invite)
+        for room in (*response.rooms.join, *getattr(response.rooms, "leave", {})):
+            self.pending_invites.pop(room, None)
+        await self.retry_invites()
         await self.channel._e2ee_maintenance()
         denials = []
         if response.next_batch != consumer["token"]:
@@ -329,8 +408,6 @@ class ManagedNioSync:
         for payload in denials:
             await self.channel._access_control_gate(payload)
         await self.dispatch(snapshot)
-        for room in response.rooms.invite:
-            await self.client.join(room)
         if not self.ready:
             self.channel._mark_channel_ready()
             self.ready = True
