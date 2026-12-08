@@ -70,6 +70,16 @@ class MessageExecution:
         self.turns = tracker._agentteams_message_turns
         self.admission_lock = tracker._agentteams_message_admission_lock
 
+    async def admit_delivery(self, key):
+        if key in self.turns:
+            return
+        entry = await asyncio.to_thread(self.matrix.message, key)
+        if entry["recovery"] != "deliver":
+            return
+        claim = await asyncio.to_thread(self.matrix.message_claim, key)
+        if claim["recovery"] == "deliver":
+            await self.deliver(claim)
+
     async def admit(self, key):
         if key in self.turns:
             return None

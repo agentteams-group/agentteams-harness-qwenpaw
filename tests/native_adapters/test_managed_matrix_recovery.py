@@ -1,0 +1,159 @@
+import asyncio
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+
+from nio import JoinResponse, SyncResponse
+import pytest
+
+from agentteams_matrix.managed_sync import ManagedNioSync
+from agentteams_matrix.message_execution import MessageExecution
+from task_recovery import RecoveryConflict
+
+
+def runner(records):
+    channel = SimpleNamespace(_client=SimpleNamespace(rooms={}, user_id="@worker:test"))
+    sync = ManagedNioSync(channel, SimpleNamespace(
+        matrix=SimpleNamespace(input=Mock(side_effect=lambda key: records[key])),
+        lock=asyncio.Lock(), messages=True,
+    ))
+    return sync
+
+
+def record(room, event_id, checkpoint=None):
+    return {"intent": "message", "room_id": room, "event_id": event_id,
+            "input": {"sender": "@human:test", "content": {"body": "@worker please continue"}},
+            "execution": {"checkpoint": checkpoint or {}}}
+
+
+@pytest.mark.asyncio
+async def test_degraded_room_dispatches_new_mention_and_saved_reply_bypasses_active_gap(monkeypatch):
+    saved = {"delivery": "pending", "result": {"key": "already-generated"}}
+    blocked, degraded, healthy = "!blocked:test", "!degraded:test", "!healthy:test"
+    rows = {"degraded": record(degraded, "$new-mention"), "blocked": record(blocked, "$blocked"),
+            "reply": record(blocked, "$pending-reply", saved), "healthy": record(healthy, "$healthy")}
+    sync = runner(rows)
+    sync.client.rooms = {room: object() for room in (blocked, degraded, healthy)}
+    sync.dispatch_message = AsyncMock()
+    monkeypatch.setattr("agentteams_matrix.managed_sync.requires_room_history", Mock(return_value=True))
+    state = {"state": {"pending": list(rows), "rooms": {
+        blocked: {"gaps": ["a"], "backfill": {"a": {"from_token": "older"}}},
+        degraded: {"gaps": ["a"], "backfill": {"a": {"from_token": "older", "boundary": True}}},
+    }}}
+
+    await sync.dispatch(state)
+
+    calls = sync.dispatch_message.await_args_list
+    assert [call.args[0] for call in calls] == ["degraded", "reply", "healthy"]
+    assert [call.kwargs.get("history_degraded", False) for call in calls] == [True, False, False]
+
+
+@pytest.mark.asyncio
+async def test_saved_reply_error_does_not_block_later_same_room_and_unavailable_row_does_not_stop_dispatch():
+    healthy = "!healthy:test"
+    saved = {"delivery": "pending", "result": {"key": "already-generated"}}
+    rows = {"reply": record(healthy, "$reply", saved), "new": record(healthy, "$new")}
+    sync = runner(rows)
+    sync.client.rooms = {healthy: object()}
+    sync.dispatch_message = AsyncMock(side_effect=[RecoveryConflict("unavailable saved delivery"), None])
+    state = {"state": {"pending": ["missing", "reply", "new"], "rooms": {}}}
+
+    await sync.dispatch(state)
+
+    assert [call.args[0] for call in sync.dispatch_message.await_args_list] == ["reply", "new"]
+
+
+@pytest.mark.asyncio
+async def test_degraded_rebuild_does_not_make_another_blocking_history_read():
+    room = "!degraded:test"
+    sync = runner({})
+    sync.client.rooms = {room: object()}
+    handle = AsyncMock()
+    sync.handler = Mock(return_value=handle)
+    sync.acl_denial = AsyncMock(return_value=False)
+    sync.execution.supplement = AsyncMock(return_value=False)
+    sync.messages = SimpleNamespace(admission_lock=asyncio.Lock(), turns={},
+                                    admit=AsyncMock(return_value={"rebuild": True}))
+    sync.room_context = AsyncMock(side_effect=OSError("history unavailable"))
+    event = SimpleNamespace(sender="@human:test", source={"content": {"body": "hello"}})
+
+    await sync.dispatch_message("new", room, record(room, "$new"), (room, event), history_degraded=True)
+
+    sync.room_context.assert_not_awaited()
+    handle.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("view_mode,claim_mode,deliver", [
+    ("verify", None, False), ("deliver", "verify", False), ("deliver", "deliver", True)])
+async def test_saved_result_delivery_only_obeys_controller_and_never_restarts_inference(view_mode, claim_mode, deliver):
+    runtime = MessageExecution.__new__(MessageExecution)
+    runtime.turns = {}
+    runtime.matrix = SimpleNamespace(message=Mock(return_value={"recovery": view_mode}),
+                                     message_claim=Mock(return_value={"recovery": claim_mode}))
+    runtime.deliver = AsyncMock()
+
+    await runtime.admit_delivery("old-event")
+
+    assert runtime.matrix.message_claim.call_count == int(view_mode == "deliver")
+    assert runtime.deliver.await_count == int(deliver)
+
+
+@pytest.mark.asyncio
+async def test_invites_discovered_after_prior_cursor_and_retried_independently_of_dispatch():
+    room1, room2 = "!invite-only-in-discovery:test", "!second:test"
+    sync = runner({})
+    sync.matrix.load = Mock(return_value={"state": {"rooms": {}, "pending": []}})
+    sync.matrix.consumer = Mock(return_value={"token": "durable"})
+    sync.matrix.sync = Mock()
+    sync.channel.sync_timeout_ms = 100
+    sync.channel._e2ee_maintenance = AsyncMock()
+    sync.channel._mark_channel_ready = Mock()
+    sync.dispatch = AsyncMock(side_effect=[RecoveryConflict("old room dispatch"), None])
+
+    sync.client.device_id = "D"
+    sync.client.access_token = "test-token"
+    sync.client.sync = AsyncMock(return_value=SyncResponse.from_dict(
+        {"next_batch": "durable", "rooms": {}}))
+    discovery = AsyncMock()
+    discovery.__aenter__.return_value = discovery
+    discovery.raise_for_status = Mock()
+    discovery.json.return_value = {"next_batch": "do-not-adopt", "rooms": {
+        "invite": {room1: {}, room2: {}},
+    }}
+    sync.client.send = AsyncMock(return_value=discovery)
+
+    join_attempts = {}
+
+    async def join(room):
+        join_attempts[room] = join_attempts.get(room, 0) + 1
+        if room == room1 and join_attempts[room] == 1:
+            raise OSError("temporary join failure")
+        return JoinResponse(room)
+
+    sync.client.join = AsyncMock(side_effect=join)
+    with pytest.raises(RecoveryConflict, match="old room dispatch"):
+        await sync.poll()
+    assert [call.args[0] for call in sync.client.join.await_args_list] == [room1, room2]
+    assert set(sync.pending_invites) == {room1}
+    assert sync.client.send.await_count == 1
+    assert "since=" not in sync.client.send.call_args.args[1]
+    assert sync.client.sync.await_args.kwargs["since"] == "durable"
+    sync.pending_invites[room1] = (0, 1)
+
+    assert await sync.poll()
+
+    assert not sync.pending_invites
+    assert [call.args[0] for call in sync.client.join.await_args_list] == [room1, room2, room1]
+    sync.matrix.sync.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_history_fetch_asks_nio_for_remaining_raw_budget():
+    from nio import RoomMessagesResponse
+
+    sync = runner({})
+    room = "!history:test"
+    sync.client.room_messages = AsyncMock(return_value=RoomMessagesResponse(room, [], "older", "next"))
+
+    assert await sync.fetch_page(room, "older", 7) == ([], "next")
+    sync.client.room_messages.assert_awaited_once_with(room, start="older", limit=7)
