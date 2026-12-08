@@ -168,6 +168,11 @@ class ManagedNioSync:
     async def dispatch_message(self, key, room, record, waiting):
         # The typed event is optional. A replacement reconstructs
         # the accepted input from durable decoded bytes.
+        promoted = record.get("promoted_for")
+        if promoted:
+            from worker_matrix_state import dispatch_input
+            record = dispatch_input(record)
+            waiting = None
         event = waiting[1] if waiting else Event.parse_event({
             **record["input"], "room_id": room, "event_id": record["event_id"]})
         handler = self.handler(event)
@@ -175,7 +180,7 @@ class ManagedNioSync:
             async with self.messages.admission_lock:
                 if any(key in turn.get("direct_supplements", ()) for turn in self.messages.turns.values()):
                     return  # The active native turn owns this pending source.
-                if await self.execution.supplement(room, event, key):
+                if not promoted and await self.execution.supplement(room, event, key):
                     return
                 control = record["input"]["content"].get("com.agentteams.control")
                 steering = (hasattr(self.channel, "_handle_direct_control")
