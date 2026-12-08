@@ -109,7 +109,8 @@ async def stream(channel, payload, native, message_run):
             await watcher
             await native.aclose()
             for control in pending:
-                await asyncio.to_thread(group.settle, control, "rejected", "run_ended")
+                reason = "run_ended" if control.get("native_attempted") else "run_ending"
+                await asyncio.to_thread(group.settle, control, "rejected", reason)
             if stop:
                 if task:
                     if not await asyncio.to_thread(report_task_stop, identity):
@@ -132,6 +133,7 @@ async def before_reasoning(channel, identity, ctx, agent):
     group, pending = state
     while pending:
         control = pending[0]
+        control["native_attempted"] = True
         await persist_supplement(channel, ctx, agent, group.ledger, group.scope["room"], control)
         await asyncio.to_thread(group.settle, control, "accepted")
         pending.pop(0)
