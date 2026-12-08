@@ -508,6 +508,14 @@ class FileSync:
         # fallback for an mc implementation that ignores excludes; it must not
         # be the only thing standing between a disk-full pull and data loss.
         exclude_args: List[str] = ["--exclude", "credentials/**"]
+        if remote_prefix == self.remote_prefix:
+            import yaml
+            from agentteams_workspace_prompt import workspace_prompt_enabled
+
+            record = self._cat(f"{remote_prefix}/runtime/runtime.yaml")
+            if self._workspace_prompt_enabled() or workspace_prompt_enabled(yaml.safe_load(record or "{}") or {}):
+                for rel in sorted(_WORKSPACE_PROMPT_FILES):
+                    exclude_args.extend(("--exclude", rel))
         for suffix in SQLITE_SIDECARS:
             exclude_args.extend(("--exclude", ".qwenpaw/workspaces/**/*" + suffix))
         for rel in sorted(protected):
@@ -578,6 +586,7 @@ class FileSync:
         self.ensure_alias()
         pushed = []
         local_root = self.local_dir.resolve()
+        workspace_prompt = self._workspace_prompt_enabled()
         for path in paths:
             if path.is_symlink() or not path.is_file() or _database_sidecar(path):
                 continue
@@ -585,6 +594,8 @@ class FileSync:
                 rel = path.resolve().relative_to(local_root)
             except ValueError:
                 raise ValueError(f"path is outside worker storage root: {path}") from None
+            if workspace_prompt and rel.as_posix() in _WORKSPACE_PROMPT_FILES:
+                continue
             key = f"{self.remote_prefix}/{rel.as_posix()}"
             data: Optional[bytes] = None
             if path.stat().st_size <= COMPARE_CONTENT_MAX_BYTES:
@@ -637,6 +648,7 @@ class FileSync:
         self.ensure_alias()
         mirrored = []
         local_root = self.local_dir.resolve()
+        workspace_prompt = self._workspace_prompt_enabled()
         for directory in directories:
             if not directory.is_dir() or directory.is_symlink():
                 continue
@@ -661,6 +673,9 @@ class FileSync:
                 if not path.is_file() or path.is_symlink():
                     continue
                 rel_to_dir = path.relative_to(directory).as_posix()
+                if workspace_prompt and (rel / rel_to_dir).as_posix() in _WORKSPACE_PROMPT_FILES:
+                    database_excludes.append(rel_to_dir)
+                    continue
                 if _native_database(path):
                     databases.append(path)
                     database_excludes.append(rel_to_dir)
@@ -808,6 +823,7 @@ class FileSync:
             self.ensure_alias()
 
         local_dir = self.local_dir
+        workspace_prompt = self._workspace_prompt_enabled()
         if local_dir.is_dir() and not timed_out:
             state = self._load_sync_state()
             tracked = (state.get("roots") or {}).get("worker") or {}
@@ -819,7 +835,7 @@ class FileSync:
                 except ValueError:
                     continue
                 rel = rel_path.as_posix()
-                if _skip_background_push(rel_path):
+                if _skip_background_push(rel_path, workspace_prompt):
                     continue
                 call_timeout = storage_timeout(rel)
                 if deadline is not None and call_timeout is None:
@@ -933,6 +949,7 @@ class FileSync:
         state = self._load_sync_state()
         files = (state.get("roots") or {}).get("worker") or {}
         local_dir = self.local_dir
+        workspace_prompt = self._workspace_prompt_enabled()
         if not local_dir.is_dir():
             return 0
         count = 0
@@ -945,7 +962,7 @@ class FileSync:
                 rel_path = path.relative_to(local_dir)
             except ValueError:
                 continue
-            if _skip_background_push(rel_path):
+            if _skip_background_push(rel_path, workspace_prompt):
                 continue
             try:
                 sha = _sha256_file(path)
@@ -964,9 +981,20 @@ class FileSync:
             timestamp = time.time()
         return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(timestamp))
 
+    def _workspace_prompt_enabled(self) -> bool:
+        from agentteams_workspace_prompt import workspace_prompt_enabled, workspace_prompt_record
 
-def _skip_background_push(rel: Path) -> bool:
+        return workspace_prompt_enabled(workspace_prompt_record(self.local_dir / "runtime/runtime.yaml"))
+
+
+_WORKSPACE_PROMPT_FILES = {"AGENTS.md", "SOUL.md", "IDENTITY.md"}
+_WORKSPACE_PROMPT_FILES |= {f".qwenpaw/workspaces/default/{name}" for name in _WORKSPACE_PROMPT_FILES}
+
+
+def _skip_background_push(rel: Path, workspace_prompt: bool = False) -> bool:
     rel_path = rel.as_posix()
+    if workspace_prompt and rel_path in _WORKSPACE_PROMPT_FILES:
+        return True
     excluded_prefixes = (
         "credentials",
         "runtime",
@@ -1003,6 +1031,7 @@ def _push_local_locked(sync: FileSync, since: float = 0) -> List[str]:
     if not local_dir.exists():
         return pushed
 
+    workspace_prompt = sync._workspace_prompt_enabled()
     sync.ensure_alias()
     for path in local_dir.rglob("*"):
         if not path.is_file() or _database_sidecar(path):
@@ -1019,7 +1048,7 @@ def _push_local_locked(sync: FileSync, since: float = 0) -> List[str]:
             continue
 
         rel = path.relative_to(local_dir)
-        if _skip_background_push(rel):
+        if _skip_background_push(rel, workspace_prompt):
             continue
 
         key = f"{sync.remote_prefix}/{rel.as_posix()}"

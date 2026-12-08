@@ -35,6 +35,7 @@ _ack_scope: ContextVar[tuple | None] = ContextVar("teamharness_ack_scope", defau
 _task_write_dirs: ContextVar[tuple[Path, Path] | None] = ContextVar("teamharness_task_write_dirs", default=None)
 _current_deliveries: ContextVar[tuple[str, ...]] = ContextVar("teamharness_current_deliveries", default=())
 _delivery_ack: ContextVar[dict | None] = ContextVar("teamharness_delivery_ack", default=None)
+_workspace_prompt: ContextVar[str] = ContextVar("agentteams_workspace_prompt", default="")
 _approval_status_records: dict[str, dict[str, Any]] = {}
 _phase_retry: ContextVar[dict | None] = ContextVar("teamharness_phase_retry", default=None)
 _phase_jobs: set[asyncio.Task] = set()
@@ -231,15 +232,30 @@ def _sanitizer_factory(_ctx: Any, _agent_config: Any):
 
         async def on_reply(self, agent, input_kwargs, next_handler):
             from agentscope.event import EventType
+            from agentteams_workspace_prompt import workspace_prompt_enabled, workspace_prompt_for_turn, workspace_prompt_record
+
             request = getattr(_ctx, "request", None)
             assigned = request is not None and _request_meta(request).get("task_execution")
-            async for event in next_handler(**input_kwargs):
-                if assigned and getattr(event, "type", None) == EventType.EXCEED_MAX_ITERS.value:
-                    # Preserve the native stop reason through QwenPaw's public
-                    # envelope metadata; model text is never recovery authority.
-                    event.metadata = {**(getattr(event, "metadata", None) or {}),
-                                      "org.agentteams.native_stop": "exceed_max_iters"}
-                yield event
+            record = workspace_prompt_record()
+            prompt = await asyncio.to_thread(workspace_prompt_for_turn, record) if workspace_prompt_enabled(record) else ""
+            stream = next_handler(**input_kwargs)
+            try:
+                while True:
+                    token = _workspace_prompt.set(prompt or "")
+                    try:
+                        event = await anext(stream)
+                    except StopAsyncIteration:
+                        break
+                    finally:
+                        _workspace_prompt.reset(token)
+                    if assigned and getattr(event, "type", None) == EventType.EXCEED_MAX_ITERS.value:
+                        # Preserve the native stop reason through QwenPaw's public
+                        # envelope metadata; model text is never recovery authority.
+                        event.metadata = {**(getattr(event, "metadata", None) or {}),
+                                          "org.agentteams.native_stop": "exceed_max_iters"}
+                    yield event
+            finally:
+                await stream.aclose()
 
         async def on_system_prompt(self, agent: Any, current_prompt: str) -> str:
             contract = _team_prompt(agent)
@@ -525,7 +541,8 @@ def _sanitizer_factory(_ctx: Any, _agent_config: Any):
 
         async def on_model_call(self, agent, input_kwargs, next_handler):
             facts = _current_deliveries.get()
-            if facts:
+            prompt = _workspace_prompt.get()
+            if facts or prompt:
                 from agentscope.message import Msg, TextBlock
 
                 messages = list(input_kwargs["messages"])
@@ -534,11 +551,13 @@ def _sanitizer_factory(_ctx: Any, _agent_config: Any):
                     "For any Task ID below, the verified terminal delivery is current. "
                     "Use it to answer this turn even if the conversation archive contains an earlier status."
                 )
-                current = TextBlock(text=rules + "\n\n" + "\n\n".join(facts))
+                blocks = [TextBlock(text=rules + "\n\n" + "\n\n".join(facts))] if facts else []
+                if prompt:
+                    blocks.append(TextBlock(text=prompt))
                 if first is None:
-                    messages.insert(0, Msg(name="Task system", role="system", content=[current]))
+                    messages.insert(0, Msg(name="Task system", role="system", content=blocks))
                 else:
-                    messages[0] = first.model_copy(update={"content": [*first.get_content_blocks(), current]})
+                    messages[0] = first.model_copy(update={"content": [*first.get_content_blocks(), *blocks]})
                 input_kwargs = {**input_kwargs, "messages": messages}
             sources = _creation_sources.get()
             if sources and os.getenv("AGENTTEAMS_OTEL_ENABLED", "").lower() == "true":
@@ -1110,6 +1129,11 @@ async def _manager_report_context(ctx: Any) -> bool:
         return False
     if meta.get("event_id"):
         ctx.extras["source_event_token"] = _source_event.set(str(meta["event_id"]))
+    if meta.get("message_execution") and meta.get("_prompt_origin_permit"):
+        from qwenpaw_worker.prompt_origin import activate
+        token = activate(meta)
+        if token is not None:
+            ctx.extras["prompt_origin_token"] = token
     if os.getenv("AGENTTEAMS_AGENT_ROLE") in {"manager", "leader", "team_leader"} and meta.get("event_id"):
         # An unavailable/invalid batch must never fall back to its first source.
         ctx.extras["creation_sources_token"] = _creation_sources.set([])
@@ -1393,6 +1417,9 @@ def _register_coordination_hook(api: Any) -> None:
         priority = 190
 
         async def run(self, ctx: Any) -> Any:
+            if (prompt_token := ctx.extras.pop("prompt_origin_token", None)) is not None:
+                from qwenpaw_worker.prompt_origin import finish
+                finish(prompt_token)
             _reset_public_task_io(ctx)
             phase = _phase_retry.get()
             token = ctx.extras.pop("phase_retry_token", None)

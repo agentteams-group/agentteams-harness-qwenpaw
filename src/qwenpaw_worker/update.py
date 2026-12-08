@@ -1574,6 +1574,8 @@ class RuntimeUpdater:
         return hashlib.sha256(payload).hexdigest()
 
     def _apply_inline_config(self, config: MemberRuntimeConfig) -> None:
+        if config.desired.get("promptSource") == "workspace-v1":
+            return
         prompt_files = {
             "IDENTITY.md": config.inline_config.get("identity", ""),
             "SOUL.md": config.inline_config.get("soul", ""),

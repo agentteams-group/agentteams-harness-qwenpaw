@@ -697,7 +697,9 @@ class Worker:
 
     def _ensure_session_file_prompt_policy(self) -> None:
         self.config.default_workspace_dir.mkdir(parents=True, exist_ok=True)
-        for file_name in ("AGENTS.md", "SOUL.md"):
+        record = self._initial_runtime_config
+        files = ("TEAMS.md",) if record and record.desired.get("promptSource") == "workspace-v1" else ("AGENTS.md", "SOUL.md")
+        for file_name in files:
             prompt_file = self.config.default_workspace_dir / file_name
             existing = prompt_file.read_text(encoding="utf-8") if prompt_file.exists() else ""
             for marker, policy in (
@@ -1190,12 +1192,14 @@ class Worker:
         )
 
     def _system_prompt_files(self, runtime_config: MemberRuntimeConfig | None = None) -> list[str]:
+        config = runtime_config or self._initial_runtime_config
+        if config and config.desired.get("promptSource") == "workspace-v1":
+            return ["MANAGER.md", "TEAMS.md"] if self.config.agent_role == "manager" else ["TEAMS.md"]
         if self.config.agent_role == "manager":
             # Old Manager AGENTS.md contains runtime-specific CLI instructions.
             # Bind the role prompt explicitly; do not load legacy instructions.
             # User package and inline instructions remain separate inputs.
             files = ["MANAGER.md", "SOUL.md", "TEAMS.md"]
-            config = runtime_config or self._initial_runtime_config
             if config and (config.inline_config.get("agents") or config.agent_package):
                 files.insert(0, "AGENTS.md")
             return files
