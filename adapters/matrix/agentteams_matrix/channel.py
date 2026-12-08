@@ -614,7 +614,7 @@ class AgentTeamsMatrixChannel(BaseChannel):
                 DIRECT_EXECUTION_KEY: {
                     "run_id": run_id, "status": status,
                     "capabilities": ["stop", "steer"],
-                    "steering_mode": "restart",
+                    "steering_mode": "native" if self._managed_sync and self._managed_sync.messages else "restart",
                     **({"message_id": message_id} if message_id else {}),
                 },
             })
@@ -676,10 +676,15 @@ class AgentTeamsMatrixChannel(BaseChannel):
             messages = self._managed_sync.messages
             current = messages.turns.get(matrix_event_key(room_id, run[0]))
             if current:
-                key = current["identity"]["event_key"]
-                view = await asyncio.to_thread(messages.matrix.message, key)
-                if action == "steer" and view["recovery"] == "verify":
-                    await self._send_plain_text(room_id, "当前工具操作的结果仍待核验，已保留原执行。")
+                if action == "steer":
+                    # Apply the pending input at the next native reasoning
+                    # boundary, after any tool result has been recorded.
+                    supplement_key = meta["shared_input_keys"][0]
+                    current.setdefault("direct_supplements", {}).setdefault(supplement_key, {
+                        "key": supplement_key, "event_id": meta["event_id"],
+                        "sender": sender_id, "body": text,
+                    })
+                    meta["direct_supplement_queued"] = True
                     return True
                 await asyncio.to_thread(messages.matrix.message_cancel, current["identity"])
         if not run[2].cancelling():
@@ -695,8 +700,8 @@ class AgentTeamsMatrixChannel(BaseChannel):
             ))
             payload["content_parts"] = [TextContent(
                 type=ContentType.TEXT,
-                text="你在执行中收到了用户补充。请结合已有对话、已完成的操作和工具结果调整后继续，"
-                     "不要重复已完成的操作。以下依次是原请求和执行期间的补充信息：",
+                text="你在执行中收到了用户补充。除非用户明确修改要求，否则保留原有要求和已完成工作的结果。"
+                     "继续执行，把原请求和补充要求的结果写进同一条最终回复。以下依次是原请求和补充信息：",
             ), *inputs]
         # The caller enqueues the original supplementary payload exactly once,
         # after native cleanup. No /stop command clears the message queue.
@@ -3398,7 +3403,7 @@ class AgentTeamsMatrixChannel(BaseChannel):
                 if await self._task_execution.supplement(room_id, event, key):
                     return
             if await self._handle_direct_control(payload, event):
-                if turn:
+                if turn and not payload["meta"].get("direct_supplement_queued"):
                     await asyncio.to_thread(self._task_execution.matrix.message_cancel, turn["identity"])
                 return
             self._enqueue_matrix_input(payload, turn)

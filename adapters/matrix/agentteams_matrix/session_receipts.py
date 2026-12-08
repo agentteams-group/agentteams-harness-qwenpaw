@@ -269,6 +269,24 @@ class SessionReceiptMiddleware(MiddlewareBase):
             if getattr(channel, "_group_runs", None):
                 from .group_controls import before_reasoning
                 await before_reasoning(channel, turn["identity"], self.ctx, agent)
+            pending = turn.get("direct_supplements")
+            if pending:
+                from .group_controls import persist_supplement
+                from runtime_control import retire_native_supplement
+                for key, control in list(pending.items()):
+                    receipts = agent.state.middle_context.setdefault(PENDING_KEY, [])
+                    entry = {"room_id": turn["room"], "event_id": control["event_id"]}
+                    if entry not in receipts:
+                        receipts.append(entry)
+                    try:
+                        await persist_supplement(channel, self.ctx, agent, matrix, turn["room"], control)
+                    except Exception:
+                        if entry in receipts:
+                            receipts.remove(entry)
+                        raise
+                    await asyncio.to_thread(retire_native_supplement, matrix, key)
+                    await channel._session_receipts.submit(turn["room"], [control["event_id"]], receipts)
+                    pending.pop(key)
         async for item in next_handler(**input_kwargs):
             yield item
 

@@ -97,6 +97,120 @@ def test_task_stop_reports_a_blocker_after_native_cleanup(monkeypatch):
     asyncio.run(run())
 
 
+def test_group_supplements_keep_both_event_ids_and_the_current_request():
+    from agentteams_matrix.group_controls import before_reasoning
+
+    async def run():
+        controls = [{'key': key, 'event_id': '$' + key, 'body': 'same text', 'sender': '@human:test'}
+                    for key in ('one', 'two')]
+        group = Mock(scope={'room': '!team:test'})
+        context = []
+        async def observe(message):
+            context.append(message.model_dump(mode='json'))
+        agent = SimpleNamespace(observe=observe, state_dict=lambda: {'state': {'context': context}})
+        store = SimpleNamespace(save_session_state=AsyncMock(),
+                                get_session_state_dict=AsyncMock(return_value={'agent': agent.state_dict()}))
+        channel = SimpleNamespace(channel='agentteams_matrix', _workspace=SimpleNamespace(session=store),
+                                  _group_runs={'active': (group, list(controls))})
+        ctx = SimpleNamespace(session_id='native-session', mode_state=None)
+        store.save_session_state.side_effect = OSError('snapshot failed')
+        with pytest.raises(OSError, match='snapshot failed'):
+            await before_reasoning(channel, {'event_key': 'active'}, ctx, agent)
+        group.settle.assert_not_called()
+        store.save_session_state.side_effect = None
+        await before_reasoning(channel, {'event_key': 'active'}, ctx, agent)
+        assert [row['metadata']['matrix_event_id'] for row in context] == ['$one', '$two']
+        assert [row['id'] for row in context] == ['matrix:one', 'matrix:two']
+        for row in context:
+            prompt = row['content'][0]['text']
+            assert 'Keep earlier requirements' in prompt and 'one final response' in prompt
+            assert prompt.endswith('same text')
+        assert [call.args for call in group.settle.call_args_list] == [(control, 'accepted') for control in controls]
+
+    asyncio.run(run())
+
+
+def test_direct_supplement_waits_for_the_current_tool_checkpoint():
+    from nio import JoinedMembersResponse
+    from worker_matrix_state import matrix_event_key
+
+    room, sender, worker = "!dm:test", "@human:test", "@worker:test"
+    original = {"identity": {"event_key": matrix_event_key(room, "$original")}}
+    matrix = Mock()
+    matrix.message.return_value = {"recovery": "verify"}
+    channel = AgentTeamsMatrixChannel.__new__(AgentTeamsMatrixChannel)
+    channel._user_id = worker
+    channel._direct_runs = {room: ("$original", sender, Mock(done=lambda: False), [], [])}
+    channel._extract_query_from_payload = lambda _: "Keep this request too"
+    channel._access_control_gate = AsyncMock(return_value=False)
+    channel._send_plain_text = AsyncMock()
+    channel._client = SimpleNamespace(joined_members=AsyncMock(
+        return_value=JoinedMembersResponse.from_dict({"joined": {worker: {}, sender: {}}}, room)))
+    channel._managed_sync = SimpleNamespace(messages=SimpleNamespace(
+        matrix=matrix, turns={original["identity"]["event_key"]: original}))
+    event = SimpleNamespace(source={"content": {"com.agentteams.control": {
+        "action": "steer", "run_id": "$original", "agent_id": worker,
+    }}})
+    payload = {"meta": {"room_id": room, "sender_id": sender, "is_dm": True,
+                        "event_id": "$supplement", "shared_input_keys": ["supplement-key"]}}
+
+    assert asyncio.run(channel._handle_direct_control(payload, event)) is True
+    assert payload["meta"]["direct_supplement_queued"]
+    assert original["direct_supplements"]["supplement-key"]["event_id"] == "$supplement"
+    matrix.message_cancel.assert_not_called()
+
+
+def test_sync_does_not_reclaim_a_supplement_owned_by_the_native_turn():
+    from agentteams_matrix.managed_sync import ManagedNioSync
+
+    async def run():
+        runtime = ManagedNioSync.__new__(ManagedNioSync)
+        runtime.handler = Mock(return_value=AsyncMock())
+        runtime.acl_denial = AsyncMock(return_value=False)
+        runtime.execution = SimpleNamespace(supplement=AsyncMock(return_value=False))
+        runtime.messages = SimpleNamespace(
+            admission_lock=asyncio.Lock(), admit=AsyncMock(),
+            turns={"original": {"direct_supplements": {"supplement": {}}}},
+        )
+        room = "!dm:test"
+        raw = {"content": {"body": "Keep this request too"}}
+        event = SimpleNamespace(sender="@human:test", source=raw)
+        await runtime.dispatch_message("supplement", room, {"input": raw}, (room, event))
+        runtime.execution.supplement.assert_not_awaited()
+        runtime.messages.admit.assert_not_awaited()
+
+    asyncio.run(run())
+
+
+def test_sync_resumes_a_retained_stop_only_for_the_matching_run(monkeypatch):
+    from agentteams_matrix import managed_sync
+
+    async def run():
+        room, sender, worker = "!dm:test", "@human:test", "@worker:test"
+        runtime = managed_sync.ManagedNioSync.__new__(managed_sync.ManagedNioSync)
+        runtime.waiting, runtime.assignments = {}, None
+        runtime.messages, runtime.matrix = Mock(), Mock()
+        runtime.client = SimpleNamespace(rooms={room: object()}, user_id=worker)
+        runtime.channel = SimpleNamespace(_direct_runs={room: ("$original", sender, Mock(done=lambda: False))})
+        handler = AsyncMock()
+        runtime.handler = Mock(return_value=handler)
+        control = {"action": "stop", "agent_id": worker, "run_id": "$other"}
+        source = {"sender": sender, "content": {"com.agentteams.control": control}}
+        runtime.matrix.input.return_value = {"intent": "control", "room_id": room,
+            "event_id": "$stop", "input": source}
+        event = object()
+        monkeypatch.setattr(managed_sync.Event, "parse_event", Mock(return_value=event))
+        snapshot = {"state": {"pending": ["stop-key"], "rooms": {}}}
+
+        await runtime.dispatch(snapshot)
+        handler.assert_not_awaited()
+        control["run_id"] = "$original"
+        await runtime.dispatch(snapshot)
+        handler.assert_awaited_once_with(runtime.client.rooms[room], event, input_key="stop-key")
+
+    asyncio.run(run())
+
+
 def test_tool_thinking_and_placeholder_are_progress_but_business_text_is_not():
     channel = AgentTeamsMatrixChannel.__new__(AgentTeamsMatrixChannel)
     channel._client = object()

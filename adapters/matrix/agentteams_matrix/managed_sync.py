@@ -9,6 +9,7 @@ from nio import (Event, MegolmEvent, RoomEncryptedAudio, RoomEncryptedFile, Room
                  RoomMessageNotice, RoomMessageText, RoomMessageVideo, RoomMessagesResponse, SyncResponse)
 
 from task_coordination import requires_room_history
+from runtime_control import GROUP_CONTROL_EVENT
 from task_recovery import RecoveryConflict
 from worker_matrix_history import backfill_round
 from worker_matrix_state import matrix_event_key
@@ -87,6 +88,15 @@ class ManagedNioSync:
 
         result = []
         for event in events:
+            raw = getattr(event, "source", {}) or {}
+            if raw.get("type") == GROUP_CONTROL_EVENT:
+                prepare_group = getattr(self.matrix, "prepare_group_input", None)
+                item = await asyncio.to_thread(prepare_group, room, self.client.user_id, raw) if prepare_group else None
+                if item:
+                    result.append(item)
+                if event.event_id == until:
+                    break
+                continue
             handler = self.handler(event)
             if not handler:
                 continue
@@ -158,12 +168,19 @@ class ManagedNioSync:
     async def dispatch_message(self, key, room, record, waiting):
         # The typed event is optional. A replacement reconstructs
         # the accepted input from durable decoded bytes.
+        promoted = record.get("promoted_for")
+        if promoted:
+            from worker_matrix_state import dispatch_input
+            record = dispatch_input(record)
+            waiting = None
         event = waiting[1] if waiting else Event.parse_event({
             **record["input"], "room_id": room, "event_id": record["event_id"]})
         handler = self.handler(event)
         if handler and not await self.acl_denial(room, event.sender, event.source["content"].get("body", "")):
             async with self.messages.admission_lock:
-                if await self.execution.supplement(room, event, key):
+                if any(key in turn.get("direct_supplements", ()) for turn in self.messages.turns.values()):
+                    return  # The active native turn owns this pending source.
+                if not promoted and await self.execution.supplement(room, event, key):
                     return
                 control = record["input"]["content"].get("com.agentteams.control")
                 steering = (hasattr(self.channel, "_handle_direct_control")
@@ -219,13 +236,24 @@ class ManagedNioSync:
                         log.warning("Ordinary Matrix work pending in %s: %s", room, type(error).__name__)
                     self.waiting.pop(key, None)
                     continue
+                if record["intent"] == "control" and not waiting:
+                    room = record["room_id"]
+                    source = record["input"]
+                    control = source["content"].get("com.agentteams.control")
+                    run = getattr(self.channel, "_direct_runs", {}).get(room)
+                    if (room in self.client.rooms and run and not run[2].done()
+                            and isinstance(control, dict) and control.get("action") == "stop"
+                            and control.get("agent_id") == self.client.user_id
+                            and control.get("run_id") == run[0] and source["sender"] == run[1]):
+                        event = Event.parse_event({**source, "room_id": room, "event_id": record["event_id"]})
+                        waiting = room, event
             if not waiting:
                 continue
             room, event = waiting
             if (snapshot["state"]["rooms"].get(room, {}).get("gaps")
                     and (record is None or await asyncio.to_thread(requires_room_history, record, self.client.user_id))):
                 continue
-            del self.waiting[key]
+            self.waiting.pop(key, None)
             await self.handler(event)(self.client.rooms[room], event, input_key=key)
 
     async def poll(self):
@@ -256,6 +284,8 @@ class ManagedNioSync:
             async with self.lock:
                 snapshot = await asyncio.to_thread(self.matrix.load)
                 snapshot = await asyncio.to_thread(self.matrix.sync, snapshot, consumer, response.next_batch, timelines)
+        elif snapshot["state"].get("group_controls"):
+            snapshot = await asyncio.to_thread(self.matrix.recover_group_controls, snapshot)
         if any(room.get("gaps") for room in snapshot["state"]["rooms"].values()):
             failures = await backfill_round(self.matrix, self.fetch_page, self.inputs)
             for room, error in failures.items():
