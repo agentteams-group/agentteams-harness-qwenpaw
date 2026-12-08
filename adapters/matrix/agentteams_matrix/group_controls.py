@@ -141,10 +141,12 @@ async def before_reasoning(channel, identity, ctx, agent):
 
 async def persist_supplement(channel, ctx, agent, matrix, room, control):
     from agentscope.message import UserMsg
+    from qwenpaw_worker.prompt_origin import revoke
 
     ref = ctx.session_id
     store = channel._workspace.session
     address = {"session_id": ref, "user_id": room, "channel": channel.channel}
+    revoke(room)
     key = control["key"]
     text = (f"[Matrix {control['event_id']}]\nThis is a supplement to the current request. "
             "Keep earlier requirements unless the user explicitly changes them and preserve completed work. "

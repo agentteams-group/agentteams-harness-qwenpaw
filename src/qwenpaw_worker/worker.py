@@ -187,6 +187,8 @@ class Worker:
 
         try:
             stage_started = self._log_worker_stage_begin("prepare_qwenpaw_runtime")
+            if os.environ.get("AGENTTEAMS_QWENPAW_PROMPT_ORIGIN_SIGNER"):
+                self._rebase_migrated_workspace_paths(self.config.qwenpaw_working_dir)
             self._link_workspace_shared()
         except Exception as exc:
             self._log_worker_stage_failed("prepare_qwenpaw_runtime", stage_started, exc)
@@ -448,11 +450,17 @@ class Worker:
         return secret_dir.resolve()
 
     def _rebase_migrated_workspace_paths(self, target_dir: Path) -> None:
-        """Point migrated CoPaw workspace metadata at the active QwenPaw tree."""
+        """Point workspace metadata from the previous install at the active tree."""
+        old_qwenpaw_workspaces = f"/root/agentteams-fs/agents/{self.config.worker_name}/.qwenpaw/workspaces"
 
         def rebase(value: object) -> object:
             if not isinstance(value, str):
                 return value
+            if value == old_qwenpaw_workspaces:
+                return str(target_dir / "workspaces")
+            if value.startswith(old_qwenpaw_workspaces + "/"):
+                relative = value.removeprefix(old_qwenpaw_workspaces + "/")
+                return str(target_dir / "workspaces" / relative)
             marker = "/.copaw/workspaces/"
             if marker in value:
                 relative = value.split(marker, 1)[1]
@@ -697,7 +705,9 @@ class Worker:
 
     def _ensure_session_file_prompt_policy(self) -> None:
         self.config.default_workspace_dir.mkdir(parents=True, exist_ok=True)
-        for file_name in ("AGENTS.md", "SOUL.md"):
+        record = self._initial_runtime_config
+        files = ("TEAMS.md",) if record and record.desired.get("promptSource") == "workspace-v1" else ("AGENTS.md", "SOUL.md")
+        for file_name in files:
             prompt_file = self.config.default_workspace_dir / file_name
             existing = prompt_file.read_text(encoding="utf-8") if prompt_file.exists() else ""
             for marker, policy in (
@@ -1190,12 +1200,14 @@ class Worker:
         )
 
     def _system_prompt_files(self, runtime_config: MemberRuntimeConfig | None = None) -> list[str]:
+        config = runtime_config or self._initial_runtime_config
+        if config and config.desired.get("promptSource") == "workspace-v1":
+            return ["MANAGER.md", "TEAMS.md"] if self.config.agent_role == "manager" else ["TEAMS.md"]
         if self.config.agent_role == "manager":
             # Old Manager AGENTS.md contains runtime-specific CLI instructions.
             # Bind the role prompt explicitly; do not load legacy instructions.
             # User package and inline instructions remain separate inputs.
             files = ["MANAGER.md", "SOUL.md", "TEAMS.md"]
-            config = runtime_config or self._initial_runtime_config
             if config and (config.inline_config.get("agents") or config.agent_package):
                 files.insert(0, "AGENTS.md")
             return files

@@ -213,6 +213,7 @@ COPY scripts/patch-qwenpaw-driver-policy-reload.py /opt/agentteams/scripts/patch
 COPY scripts/patch-qwenpaw-matrix-cron-final.py /opt/agentteams/scripts/patch-qwenpaw-matrix-cron-final.py
 COPY scripts/patch-qwenpaw-startup-discovery.py /opt/agentteams/scripts/patch-qwenpaw-startup-discovery.py
 COPY scripts/patch-qwenpaw-private-cleanup.py /opt/agentteams/scripts/patch-qwenpaw-private-cleanup.py
+COPY scripts/patch-qwenpaw-prompt-shell.py /opt/agentteams/scripts/patch-qwenpaw-prompt-shell.py
 # In-place runtime upgrade: two-phase orchestrator + checker CLI, kept next to
 # the patch script so the orchestrator's `$(dirname $0)` resolution finds both
 # the patch (re-applied after an S3 package swap) and the checker.
@@ -223,6 +224,7 @@ RUN /opt/venv/qwenpaw/bin/python /opt/agentteams/scripts/patch-qwenpaw-startup-d
     /opt/venv/qwenpaw/bin/python /opt/agentteams/scripts/patch-qwenpaw-driver-policy-reload.py && \
     /opt/venv/qwenpaw/bin/python /opt/agentteams/scripts/patch-qwenpaw-matrix-cron-final.py && \
     /opt/venv/qwenpaw/bin/python /opt/agentteams/scripts/patch-qwenpaw-private-cleanup.py && \
+    /opt/venv/qwenpaw/bin/python /opt/agentteams/scripts/patch-qwenpaw-prompt-shell.py && \
     /opt/venv/qwenpaw/bin/python /tmp/check_driver_policy_reload.py && \
     rm /tmp/check_driver_policy_reload.py
 
@@ -238,4 +240,5 @@ COPY health_adapter.py /opt/agentteams/health_adapter.py
 RUN printf '#!/bin/sh\nexec /opt/venv/qwenpaw/bin/python /opt/agentteams/health_adapter.py "$@"\n' > /opt/agentteams/harness-health \
     && chmod 0755 /opt/agentteams/harness-health
 
+LABEL io.agentteams.harness.prompt-source="workspace-v1"
 ENTRYPOINT ["/opt/agentteams/scripts/qwenpaw-worker-entrypoint.sh"]

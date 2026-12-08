@@ -949,6 +949,8 @@ class AgentTeamsMatrixChannel(BaseChannel):
         if turn:
             identity = turn["identity"]
             meta.update(message_execution=identity, message_session_id=turn["session_id"])
+            if turn.get("prompt_origin_permit"):
+                meta["_prompt_origin_permit"] = turn["prompt_origin_permit"]
             if turn.get('task_context'):
                 meta['task_continuation'] = turn['task_context']
             if turn.get("history"):

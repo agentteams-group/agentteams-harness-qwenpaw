@@ -26,6 +26,7 @@ set -e
 ENV_LIB="${AGENTTEAMS_ENV_LIB:-/opt/agentteams/scripts/lib/agentteams-env.sh}"
 source "${ENV_LIB}"
 export AGENTTEAMS_OTEL_RUNTIME=qwenpaw
+export PYTHONPATH="/opt/agentteams/scripts/lib${PYTHONPATH:+:${PYTHONPATH}}"
 
 AGENT_ROLE="${AGENTTEAMS_AGENT_ROLE:-${AGENTTEAMS_WORKER_ROLE:-worker}}"
 if [ "${AGENT_ROLE}" = "manager" ]; then
@@ -39,6 +40,14 @@ WORKER_CR_NAME="${AGENTTEAMS_WORKER_CR_NAME:-${WORKER_NAME}}"
 # install_dir is its parent so install_dir/<name> == HOME.
 INSTALL_DIR="/root/agentteams-fs/agents"
 WORKER_HOME="${AGENTTEAMS_WORKER_HOME:-${INSTALL_DIR}/${WORKER_NAME}}"
+if [[ -n "${AGENTTEAMS_QWENPAW_PROMPT_ORIGIN_SIGNER:-}" ]]; then
+    WORKER_HOME="${AGENTTEAMS_WORKER_HOME:-/opt/agent-data/agents/${WORKER_NAME}}"
+    if [[ "${WORKER_HOME##*/}" != "${WORKER_NAME}" ]]; then
+        echo "Protected QwenPaw home must end with the Worker name" >&2
+        exit 1
+    fi
+    INSTALL_DIR="${WORKER_HOME%/*}"
+fi
 CONSOLE_PORT="${AGENTTEAMS_CONSOLE_PORT:-8088}"
 
 log() {
@@ -119,6 +128,9 @@ fi
 # AGENTTEAMS_QWENPAW_VENV lets tests point the runtime at a stub venv; the
 # default is the image path.
 VENV="${AGENTTEAMS_QWENPAW_VENV:-/opt/venv/qwenpaw}"
+if [[ -n "${AGENTTEAMS_QWENPAW_PROMPT_ORIGIN_SIGNER:-}" ]]; then
+    "${VENV}/bin/python" /opt/agentteams/scripts/patch-qwenpaw-prompt-shell.py
+fi
 
 CMD_ARGS=(
     --name "${WORKER_NAME}"

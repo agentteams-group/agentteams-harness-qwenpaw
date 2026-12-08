@@ -42,6 +42,7 @@ def test_mirror_all_restores_worker_and_shared_storage(tmp_path: Path, monkeypat
     sync.mirror_all()
 
     assert commands == [
+        ("cat", "agentteams/agentteams-storage/agents/worker-a/runtime/runtime.yaml"),
         (
             "mirror",
             "agentteams/agentteams-storage/agents/worker-a/",
@@ -75,6 +76,8 @@ def test_mirror_retries_short_reads_with_a_limit(tmp_path: Path, monkeypatch, fa
     calls = []
 
     def fake_mc(*args, **_kwargs):
+        if args[0] == "cat":
+            return subprocess.CompletedProcess(args, 0, stdout="{}", stderr="")
         calls.append(args)
         if len(calls) <= failures:
             raise subprocess.CalledProcessError(1, args, stderr="Input reader closed pre-maturely. Expected `224` bytes, but only received `176` bytes.")
@@ -230,7 +233,8 @@ def test_storage_alias_derives_from_agentteams_storage_prefix(tmp_path: Path, mo
     assert sync._object_path("agents/worker-a/file.txt") == "agentteams/agentteams-storage/agents/worker-a/file.txt"
 
 
-def test_push_local_uploads_worker_files_but_skips_controller_owned_state(tmp_path: Path, monkeypatch) -> None:
+@pytest.mark.parametrize("workspace_prompt", [False, True])
+def test_push_local_uploads_worker_files_but_skips_controller_owned_state(tmp_path: Path, monkeypatch, workspace_prompt) -> None:
     sync = _sync(tmp_path)
     uploads = []
 
@@ -247,7 +251,7 @@ def test_push_local_uploads_worker_files_but_skips_controller_owned_state(tmp_pa
         ".qwenpaw/logs/qwenpaw-worker.log": "worker log",
         ".qwenpaw/workspaces/default/tool_result/result.json": "{}",
         ".qwenpaw/workspaces/default/file_store/a.bin": "file",
-        "runtime/runtime.yaml": "controller owned runtime config",
+        "runtime/runtime.yaml": "desired: {promptSource: workspace-v1}" if workspace_prompt else "desired: {state: Running}",
         "credentials/token": "secret",
         "shared/tasks/t-1/result.md": "team shared",
         "global-shared/reference.md": "global shared",
@@ -269,7 +273,7 @@ def test_push_local_uploads_worker_files_but_skips_controller_owned_state(tmp_pa
 
     pushed = push_local(sync, since=0)
 
-    assert set(pushed) == {
+    expected = {
         "SOUL.md",
         ".qwenpaw/workspaces/default/AGENTS.md",
         ".qwenpaw/workspaces/default/TEAMS.md",
@@ -279,20 +283,14 @@ def test_push_local_uploads_worker_files_but_skips_controller_owned_state(tmp_pa
         ".qwenpaw/workspaces/default/skills/custom/SKILL.md",
         ".qwenpaw/agent-packages/current/AGENTS.md",
     }
+    if workspace_prompt:
+        expected.difference_update({"SOUL.md", ".qwenpaw/workspaces/default/AGENTS.md"})
+    assert set(pushed) == expected
     assert "runtime/runtime.yaml" not in pushed
     assert not any("credentials" in item for item in pushed)
     assert not any("logs/" in item for item in pushed)
     assert not any("shared/" in item for item in pushed)
-    assert set(uploads) == {
-        "agentteams/agentteams-storage/agents/worker-a/SOUL.md",
-        "agentteams/agentteams-storage/agents/worker-a/.qwenpaw/workspaces/default/AGENTS.md",
-        "agentteams/agentteams-storage/agents/worker-a/.qwenpaw/workspaces/default/TEAMS.md",
-        "agentteams/agentteams-storage/agents/worker-a/.qwenpaw/workspaces/default/config/mcporter.json",
-        "agentteams/agentteams-storage/agents/worker-a/.qwenpaw/plugins/teamharness/plugin.py",
-        "agentteams/agentteams-storage/agents/worker-a/.qwenpaw/skill_pool/teamharness-communication/SKILL.md",
-        "agentteams/agentteams-storage/agents/worker-a/.qwenpaw/workspaces/default/skills/custom/SKILL.md",
-        "agentteams/agentteams-storage/agents/worker-a/.qwenpaw/agent-packages/current/AGENTS.md",
-    }
+    assert set(uploads) == {f"agentteams/agentteams-storage/agents/worker-a/{path}" for path in expected}
 
 
 def test_push_paths_persists_selected_migration_files_in_order(tmp_path: Path, monkeypatch) -> None:

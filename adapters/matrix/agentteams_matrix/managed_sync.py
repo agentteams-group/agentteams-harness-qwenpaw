@@ -3,6 +3,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import os
 
 from nio import (Event, MegolmEvent, RoomEncryptedAudio, RoomEncryptedFile, RoomEncryptedImage,
                  RoomEncryptedVideo, RoomContextResponse, RoomMessageAudio, RoomMessageFile, RoomMessageImage,
@@ -30,6 +31,27 @@ class ManagedNioSync:
         # Typed events await their batch/page commit and any prior room gap.
         self.waiting = {}
         self.assignments = getattr(execution, "assignments", None)
+        self.prompt_inputs = None
+        from qwenpaw_worker.prompt_origin import SIGNER_ENV
+        if os.getenv(SIGNER_ENV):
+            from agentteams_prompt_origin import PromptInputs
+            self.prompt_inputs = PromptInputs()
+
+    def observe_prompt_inputs(self, consumer, response):
+        if self.prompt_inputs is None:
+            return
+        import yaml
+        from pathlib import Path
+        runtime = yaml.safe_load(Path(os.environ["TEAMHARNESS_RUNTIME_CONFIG"]).read_text())
+        room = (runtime.get("team") or {}).get("teamRoomId")
+        if runtime["member"].get("role") != "team_leader" or not room:
+            return
+        joined = response.rooms.join.get(room)
+        timeline = {"limited": joined.timeline.limited, "events": [
+            {**event.source, "event_id": event.event_id} for event in joined.timeline.events
+            if isinstance(event, RoomMessageText)]} if joined else {}
+        payload = {"next_batch": response.next_batch, "rooms": {"join": {room: {"timeline": timeline}}}}
+        self.prompt_inputs.observe(consumer["token"], payload, room)
 
     def task_scan_complete(self):
         if not self.tasks_scanned:
@@ -181,6 +203,9 @@ class ManagedNioSync:
                 if any(key in turn.get("direct_supplements", ()) for turn in self.messages.turns.values()):
                     return  # The active native turn owns this pending source.
                 if not promoted and await self.execution.supplement(room, event, key):
+                    if self.prompt_inputs:
+                        from qwenpaw_worker.prompt_origin import revoke
+                        revoke(room)
                     return
                 control = record["input"]["content"].get("com.agentteams.control")
                 steering = (hasattr(self.channel, "_handle_direct_control")
@@ -188,6 +213,15 @@ class ManagedNioSync:
                 if steering or not any(turn["room"] == room for turn in self.messages.turns.values()):
                     turn = await self.messages.admit(key)
                     if turn:
+                        if self.prompt_inputs and steering:
+                            from qwenpaw_worker.prompt_origin import revoke
+                            revoke(room)
+                        if self.prompt_inputs and not steering and isinstance(event, RoomMessageText):
+                            source = self.prompt_inputs.take({"event_id": event.event_id, "room_id": room,
+                                                             "sender": event.sender, "body": event.body})
+                            if source:
+                                from qwenpaw_worker.prompt_origin import offer
+                                turn["prompt_origin_permit"] = offer(room, source, event.sender)
                         if turn["rebuild"] and await asyncio.to_thread(requires_room_history, record, self.client.user_id):
                             turn["history"] = await self.room_context(record)
                         await handler(self.client.rooms[room], event, input_key=key, turn=turn)
@@ -284,6 +318,7 @@ class ManagedNioSync:
             async with self.lock:
                 snapshot = await asyncio.to_thread(self.matrix.load)
                 snapshot = await asyncio.to_thread(self.matrix.sync, snapshot, consumer, response.next_batch, timelines)
+                self.observe_prompt_inputs(consumer, response)
         elif snapshot["state"].get("group_controls"):
             snapshot = await asyncio.to_thread(self.matrix.recover_group_controls, snapshot)
         if any(room.get("gaps") for room in snapshot["state"]["rooms"].values()):
