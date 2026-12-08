@@ -1333,6 +1333,10 @@ async def _manager_report_context(ctx: Any) -> bool:
                         await ctx.agent.toolkit.remove_tool(tool["function"]["name"])
             return False
         event = meta.get("teamharness_workflow") or {}
+        if not event and ctx.extras.get("prompt_origin_token") is not None:
+            # Live Matrix conversation can use the native shell. The Controller
+            # authorizes the event's sender for the specific prompt operation.
+            return False
         main_id = event.get("task_id") if event.get("type") == "MAIN_TASK_COMPLETED" else ""
         if not main_id and (event.get("type") != "PROJECT_COMPLETED" or not event.get("project_id")):
             return True
