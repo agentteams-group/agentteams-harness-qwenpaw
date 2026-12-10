@@ -3208,6 +3208,10 @@ class AgentTeamsMatrixChannel(BaseChannel):
             await self._send_plain_text(room_id, readiness_reply)
             return
 
+        if not is_dm and prepare:
+            from leader_room_input import is_automatic_delegation_return
+            if await asyncio.to_thread(is_automatic_delegation_return, room_id, event.source, self._user_id):
+                return
         # The fallback only accepts Core-verified traffic at the managed inbox boundary.
         leader_intake = bool(turn and turn.get("leader_intake"))
         if not is_dm and not leader_intake:

@@ -618,6 +618,12 @@ def _sanitizer_factory(_ctx: Any, _agent_config: Any):
             route = _requester_route.get()
             coordinator = _coordinator_route.get()
             name = str(getattr(call, "name", "")).split("__")[-1]
+            if (_ctx is not None and getattr(call, "name", "") in {"mcp__teamharness__message", "teamharness__message"}
+                    and isinstance(args, dict)):
+                meta = _request_meta(_ctx.request)
+                if meta.get("leader_intake") and args.get("target") == "room:" + meta.get("room_id", ""):
+                    args = {**args, "replyToEventId": meta["event_id"]}
+                    call.input = json.dumps(args, ensure_ascii=False) if json_input else args
             if (route or coordinator) and isinstance(args, dict):
                 if name == "message":
                     if _source_event.get():
