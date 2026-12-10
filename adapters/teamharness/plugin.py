@@ -542,7 +542,7 @@ def _sanitizer_factory(_ctx: Any, _agent_config: Any):
         async def on_model_call(self, agent, input_kwargs, next_handler):
             facts = _current_deliveries.get()
             prompt = _workspace_prompt.get()
-            if _ctx is not None and _request_meta(_ctx.request).get("leader_intake"):
+            if _request_meta(getattr(_ctx, "request", None)).get("leader_intake"):
                 from leader_room_input import TRIAGE_INSTRUCTIONS
                 prompt = "\n\n".join(filter(None, (prompt, TRIAGE_INSTRUCTIONS)))
             if facts or prompt:
@@ -623,7 +623,7 @@ def _sanitizer_factory(_ctx: Any, _agent_config: Any):
             name = str(getattr(call, "name", "")).split("__")[-1]
             if (_ctx is not None and getattr(call, "name", "") in {"mcp__teamharness__message", "teamharness__message"}
                     and isinstance(args, dict)):
-                meta = _request_meta(_ctx.request)
+                meta = _request_meta(getattr(_ctx, "request", None))
                 if meta.get("leader_intake") and args.get("target") == "room:" + meta.get("room_id", ""):
                     args = {**args, "replyToEventId": meta["event_id"]}
                     call.input = json.dumps(args, ensure_ascii=False) if json_input else args
@@ -806,6 +806,8 @@ def _load_trace_module() -> Any | None:
 
 
 def _request_meta(request: Any) -> dict[str, Any]:
+    if request is None:
+        return {}
     data = request.model_dump() if hasattr(request, "model_dump") else vars(request)
     meta = dict(data.get("channel_meta") or data.get("meta") or {})
     context = data.get("request_context") or {}
