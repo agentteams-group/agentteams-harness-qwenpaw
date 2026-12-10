@@ -28,6 +28,7 @@ async def test_registration_and_poll_failures_leave_receiver_available_for_later
     import asyncio
     sync = ManagedNioSync.__new__(ManagedNioSync)
     sync.lock = asyncio.Lock()
+    sync.dispatch_wakeup = asyncio.Event()
     sync.matrix = SimpleNamespace(start=Mock(side_effect=[OSError('Controller restarting'), None]))
     sync.poll = AsyncMock(side_effect=[OSError('temporary sync failure')] * 4 + [False])
     with patch('agentteams_matrix.managed_sync.asyncio.sleep', new_callable=AsyncMock) as sleep:
