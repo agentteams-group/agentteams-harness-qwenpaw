@@ -12,7 +12,7 @@ from nio import (Event, JoinResponse, MegolmEvent, RoomEncryptedAudio, RoomEncry
 
 from task_coordination import requires_room_history
 from runtime_control import GROUP_CONTROL_EVENT
-from task_recovery import RecoveryConflict
+from task_recovery import MetadataConflict, RecoveryConflict
 from worker_matrix_history import backfill_round, history_blocking, history_incomplete
 from worker_matrix_state import matrix_event_key
 
@@ -28,6 +28,8 @@ class ManagedNioSync:
         self.lock = execution.lock
         self.messages = getattr(execution, "messages", None)
         self.ready = False
+        self.dispatch_wakeup = asyncio.Event()
+        self.inbox_scanned = False
         self.tasks_scanned = False
         # Typed events await their batch/page commit and any prior room gap.
         self.waiting = {}
@@ -60,7 +62,7 @@ class ManagedNioSync:
     def task_scan_complete(self):
         if not self.tasks_scanned:
             self.tasks_scanned = True
-            if self.ready:
+            if self.inbox_scanned:
                 from worker_handoff import recovery_scanned
                 recovery_scanned()
 
@@ -395,37 +397,63 @@ class ManagedNioSync:
                 timelines.append({"room_id": room, "inputs": await self.inputs(room, timeline.events, denials=denials),
                                   "limited": timeline.limited, "prev_batch": timeline.prev_batch})
             async with self.lock:
-                snapshot = await asyncio.to_thread(self.matrix.load)
-                snapshot = await asyncio.to_thread(self.matrix.sync, snapshot, consumer, response.next_batch, timelines)
+                for attempt in range(3):
+                    snapshot = await asyncio.to_thread(self.matrix.load)
+                    try:
+                        await asyncio.to_thread(self.matrix.sync, snapshot, consumer, response.next_batch, timelines)
+                        break
+                    except MetadataConflict:
+                        # A history commit can advance the ETag without changing the live cursor.
+                        if attempt == 2:
+                            raise
                 self.observe_prompt_inputs(consumer, response)
         elif snapshot["state"].get("group_controls"):
-            snapshot = await asyncio.to_thread(self.matrix.recover_group_controls, snapshot)
-        if any(room.get("gaps") for room in snapshot["state"]["rooms"].values()):
-            failures = await backfill_round(self.matrix, self.fetch_page, self.inputs)
-            for room, error in failures.items():
-                log.warning("Matrix history pending in %s: %s", room, type(error).__name__)
-            snapshot = await asyncio.to_thread(self.matrix.load)
+            await asyncio.to_thread(self.matrix.recover_group_controls, snapshot)
+        self.ready = True
+        self.dispatch_wakeup.set()
         for payload in denials:
             await self.channel._access_control_gate(payload)
-        await self.dispatch(snapshot)
-        if not self.ready:
-            self.channel._mark_channel_ready()
-            self.ready = True
-            if self.tasks_scanned:
-                from worker_handoff import recovery_scanned
-                recovery_scanned()
         return True
+
+    async def dispatch_loop(self):
+        while True:
+            await self.dispatch_wakeup.wait()
+            self.dispatch_wakeup.clear()
+            try:
+                # The event is only a wake-up; recover ordered work from the durable inbox.
+                async with self.lock:
+                    snapshot = await asyncio.to_thread(self.matrix.load)
+                if any(room.get("gaps") for room in snapshot["state"]["rooms"].values()):
+                    failures = await backfill_round(self.matrix, self.fetch_page, self.inputs)
+                    for room, error in failures.items():
+                        log.warning("Matrix history pending in %s: %s", room, type(error).__name__)
+                    async with self.lock:
+                        snapshot = await asyncio.to_thread(self.matrix.load)
+                await self.dispatch(snapshot)
+                if not self.inbox_scanned:
+                    self.channel._mark_channel_ready()
+                    self.inbox_scanned = True
+                    if self.tasks_scanned:
+                        from worker_handoff import recovery_scanned
+                        recovery_scanned()
+            except Exception:
+                log.exception("Worker Matrix dispatch failed; retrying on the next inbox notification")
 
     async def run(self):
         registered = False
-        while True:
-            try:
-                if not registered:
-                    async with self.lock:
-                        await asyncio.to_thread(self.matrix.start)
-                    registered = True
-                if not await self.poll():
-                    return
-            except Exception:
-                log.exception("Worker Matrix sync failed; retrying from the shared cursor")
-                await asyncio.sleep(5)
+        dispatcher = asyncio.create_task(self.dispatch_loop())
+        try:
+            while True:
+                try:
+                    if not registered:
+                        async with self.lock:
+                            await asyncio.to_thread(self.matrix.start)
+                        registered = True
+                    if not await self.poll():
+                        return
+                except Exception:
+                    log.exception("Worker Matrix sync failed; retrying from the shared cursor")
+                    await asyncio.sleep(5)
+        finally:
+            dispatcher.cancel()
+            await asyncio.gather(dispatcher, return_exceptions=True)

@@ -108,7 +108,7 @@ async def test_invites_discovered_after_prior_cursor_and_retried_independently_o
     sync.channel.sync_timeout_ms = 100
     sync.channel._e2ee_maintenance = AsyncMock()
     sync.channel._mark_channel_ready = Mock()
-    sync.dispatch = AsyncMock(side_effect=[RecoveryConflict("old room dispatch"), None])
+    sync.dispatch = AsyncMock()
 
     sync.client.device_id = "D"
     sync.client.access_token = "test-token"
@@ -131,8 +131,7 @@ async def test_invites_discovered_after_prior_cursor_and_retried_independently_o
         return JoinResponse(room)
 
     sync.client.join = AsyncMock(side_effect=join)
-    with pytest.raises(RecoveryConflict, match="old room dispatch"):
-        await sync.poll()
+    assert await sync.poll()
     assert [call.args[0] for call in sync.client.join.await_args_list] == [room1, room2]
     assert set(sync.pending_invites) == {room1}
     assert sync.client.send.await_count == 1
@@ -145,6 +144,62 @@ async def test_invites_discovered_after_prior_cursor_and_retried_independently_o
     assert not sync.pending_invites
     assert [call.args[0] for call in sync.client.join.await_args_list] == [room1, room2, room1]
     sync.matrix.sync.assert_not_called()
+    sync.dispatch.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_later_sync_commits_to_inbox_while_dispatch_is_blocked():
+    sync = runner({})
+    sync.client.device_id = "D"
+    sync.client.sync = AsyncMock(side_effect=[
+        SyncResponse.from_dict({"next_batch": token, "rooms": {}}) for token in ("first", "second")
+    ])
+    sync.channel.sync_timeout_ms = 100
+    sync.channel._e2ee_maintenance = AsyncMock()
+    sync.channel._mark_channel_ready = Mock()
+    sync.invites_discovered = True
+    inbox = {"state": {"rooms": {}, "pending": []}}
+    sync.matrix.load = Mock(side_effect=lambda: inbox)
+    sync.matrix.consumer = Mock(side_effect=lambda *_args, **_kwargs: {
+        "token": inbox["state"]["pending"][-1] if inbox["state"]["pending"] else ""
+    })
+
+    def commit(snapshot, consumer, token, timelines):
+        nonlocal inbox
+        inbox = {"state": {"rooms": {}, "pending": [*snapshot["state"]["pending"], token]}}
+        return inbox
+
+    sync.matrix.sync = Mock(side_effect=commit)
+    dispatch_started = asyncio.Event()
+    release_dispatch = asyncio.Event()
+    second_dispatch_finished = asyncio.Event()
+
+    async def dispatch(snapshot):
+        if snapshot["state"]["pending"] == ["first"]:
+            dispatch_started.set()
+            await release_dispatch.wait()
+        else:
+            assert snapshot["state"]["pending"] == ["first", "second"]
+            second_dispatch_finished.set()
+
+    sync.dispatch = AsyncMock(side_effect=dispatch)
+    dispatch_task = asyncio.create_task(sync.dispatch_loop())
+    try:
+        assert await sync.poll()
+        await asyncio.wait_for(dispatch_started.wait(), timeout=1)
+        assert await asyncio.wait_for(sync.poll(), timeout=1)
+        assert sync.client.sync.await_args.kwargs["since"] == "first"
+        assert inbox["state"]["pending"] == ["first", "second"]
+        assert sync.dispatch.await_count == 1
+        sync.channel._mark_channel_ready.assert_not_called()
+
+        release_dispatch.set()
+        await asyncio.wait_for(second_dispatch_finished.wait(), timeout=1)
+        assert sync.dispatch.await_count == 2
+        sync.channel._mark_channel_ready.assert_called_once()
+    finally:
+        dispatch_task.cancel()
+        await asyncio.gather(dispatch_task, return_exceptions=True)
 
 
 @pytest.mark.asyncio
