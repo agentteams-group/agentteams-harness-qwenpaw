@@ -83,10 +83,10 @@ class ManagedNioSync:
             raise RecoveryConflict("Matrix timeline still contains an undecrypted event")
         return None
 
-    async def prepare(self, room, event, intent, *, task_id=None):
+    async def prepare(self, room, event, intent, *, task_id=None, leader_intake=False):
         source = {"sender": event.sender, "type": event.source["type"],
                   "origin_server_ts": event.server_timestamp, "content": event.source["content"]}
-        return await asyncio.to_thread(self.matrix.prepare_input, room, event.event_id, source, intent, task_id=task_id)
+        return await asyncio.to_thread(self.matrix.prepare_input, room, event.event_id, source, intent, task_id=task_id, **({"leader_intake": True} if leader_intake else {}))
 
     async def acl_denial(self, room, sender, body):
         channel = self.channel
@@ -213,7 +213,9 @@ class ManagedNioSync:
                     # or re-enter inference on behalf of an already saved answer.
                     await self.messages.admit_delivery(key)
                     return
-                if not promoted and await self.execution.supplement(room, event, key):
+                from leader_room_input import is_leader_intake
+                leader_intake = is_leader_intake(record)
+                if not leader_intake and not promoted and await self.execution.supplement(room, event, key):
                     if self.prompt_inputs:
                         from qwenpaw_worker.prompt_origin import revoke
                         revoke(room)
@@ -224,6 +226,8 @@ class ManagedNioSync:
                 if steering or not any(turn["room"] == room for turn in self.messages.turns.values()):
                     turn = await self.messages.admit(key)
                     if turn:
+                        if leader_intake:
+                            turn["leader_intake"] = True
                         if self.prompt_inputs and steering:
                             from qwenpaw_worker.prompt_origin import revoke
                             revoke(room)

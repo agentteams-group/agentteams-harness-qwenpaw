@@ -3208,12 +3208,18 @@ class AgentTeamsMatrixChannel(BaseChannel):
             await self._send_plain_text(room_id, readiness_reply)
             return
 
-        # Mention check for group rooms
-        if not is_dm:
+        # The fallback only accepts Core-verified traffic at the managed inbox boundary.
+        leader_intake = bool(turn and turn.get("leader_intake"))
+        if not is_dm and not leader_intake:
             if teamharness_self_trigger is None and self._require_mention(room_id) and not self._was_mentioned(
                 event,
                 text,
             ):
+                if prepare:
+                    from leader_room_input import managed_leader_room_input
+                    raw = {**event.source, "sender": sender_id}
+                    if await asyncio.to_thread(managed_leader_room_input, room_id, raw, self._user_id):
+                        return await prepare(room_id, event, "message", leader_intake=True)
                 # Thread events that don't mention us are silently ignored
                 if is_thread_event:
                     record_drop(
@@ -3371,8 +3377,13 @@ class AgentTeamsMatrixChannel(BaseChannel):
                 "teamharness_requester_route": (getattr(event, "source", {}) or {}).get("content", {}).get("org.agentteams.requester_route", {}),
                 "teamharness_coordinator_route": (getattr(event, "source", {}) or {}).get("content", {}).get("org.agentteams.coordinator_route", {}),
                 "is_thread_event": is_thread_event,
+                **({"leader_intake": True} if leader_intake else {}),
             },
         }
+        if leader_intake:
+            from leader_room_input import triage_prompt
+            content_parts.insert(0, TextContent(type=ContentType.TEXT,
+                text=triage_prompt(room_id, event.event_id, "")))
         workflow = payload["meta"]["teamharness_workflow"]
         if control is None and isinstance(workflow, dict) and workflow.get("type") in {"MAIN_TASK_COMPLETED", "PROJECT_COMPLETED"}:
             # Keep the completion's verified routing metadata out of the
@@ -3402,7 +3413,7 @@ class AgentTeamsMatrixChannel(BaseChannel):
             if self._task_execution:
                 key = input_key or await self._task_execution.accept_input(room_id, event, intent)
                 payload["meta"]["shared_input_keys"] = [key]
-                if await self._task_execution.supplement(room_id, event, key):
+                if not leader_intake and await self._task_execution.supplement(room_id, event, key):
                     return
             if await self._handle_direct_control(payload, event):
                 if turn and not payload["meta"].get("direct_supplement_queued"):
@@ -4900,6 +4911,8 @@ class AgentTeamsMatrixChannel(BaseChannel):
         if send_meta.get("message_execution") or send_meta.get("task_execution") or _is_task_coordination(send_meta):
             if self._is_message_event(message_type):
                 send_meta[_MATRIX_PENDING_FINAL_MESSAGE_KEY] = event
+                return
+            if send_meta.get("leader_intake"):
                 return
             send_meta.pop(_MATRIX_PENDING_FINAL_MESSAGE_KEY, None)
             send_meta.pop(_MATRIX_STREAMING_FINAL_TEXT_KEY, None)
