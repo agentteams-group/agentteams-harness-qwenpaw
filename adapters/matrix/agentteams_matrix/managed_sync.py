@@ -102,7 +102,7 @@ class ManagedNioSync:
                 "content_parts": [{"type": "text", "text": body}]}
 
     async def inputs(self, room, events, until=None, *, denials=None):
-        async def prepare(room, event, intent, *, task_id=None):
+        async def prepare(room, event, intent, *, task_id=None, leader_intake=False):
             # Task notifications have their own Controller authorization.
             # The SDK's normal ACL gate has side effects (pending request and
             # deny notice), so defer those until after committing a live batch.
@@ -112,7 +112,8 @@ class ManagedNioSync:
                     if denials is not None and intent != "context":
                         denials.append(blocked)
                     return None
-            return await self.prepare(room, event, intent, task_id=task_id)
+            options = {"leader_intake": True} if leader_intake else {}
+            return await self.prepare(room, event, intent, task_id=task_id, **options)
 
         result = []
         for event in events:

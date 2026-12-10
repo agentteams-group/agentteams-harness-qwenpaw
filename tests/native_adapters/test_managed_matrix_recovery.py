@@ -212,3 +212,22 @@ async def test_history_fetch_asks_nio_for_remaining_raw_budget():
 
     assert await sync.fetch_page(room, "older", 7) == ([], "next")
     sync.client.room_messages.assert_awaited_once_with(room, start="older", limit=7)
+
+
+@pytest.mark.asyncio
+async def test_leader_intake_keeps_the_work_flag_through_native_acl():
+    room = "!team:test"
+    sync = runner({})
+    sync.client.rooms = {room: object()}
+    sync.matrix.input = Mock(return_value=None)
+    sync.acl_denial = AsyncMock(return_value=None)
+    sync.prepare = AsyncMock(return_value={"intent": "message", "work": {"kind": "message", "leader_intake": True}})
+    event = SimpleNamespace(event_id="$human", sender="@human:test",
+                            source={"type": "m.room.message", "content": {"body": "Please check"}})
+
+    async def handle(_room, source, *, prepare):
+        return await prepare(room, source, "message", leader_intake=True)
+
+    sync.handler = Mock(return_value=handle)
+    assert await sync.inputs(room, [event]) == [{"intent": "message", "work": {"kind": "message", "leader_intake": True}}]
+    sync.prepare.assert_awaited_once_with(room, event, "message", task_id=None, leader_intake=True)
