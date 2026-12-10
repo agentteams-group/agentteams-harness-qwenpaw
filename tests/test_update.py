@@ -216,6 +216,15 @@ def test_runtime_updater_syncs_and_enables_assigned_skills(tmp_path: Path) -> No
     assert (config.default_workspace_dir / "skills" / "competition-skill" / "SKILL.md").is_file()
     assert updater.api_client.enabled_skills == ["competition-skill"]
 
+    updater.apply_once(
+        runtime_config=MemberRuntimeConfig(
+            path=config.runtime_config_path,
+            raw={"metadata": {"generation": "2"}, "member": {"runtime": "qwenpaw"}},
+        ),
+    )
+
+    assert updater.api_client.disabled_skills == ["competition-skill"]
+
 
 def test_bad_assigned_skill_warns_without_blocking_healthy_skills_and_recovers(tmp_path: Path, caplog) -> None:
     config = _config(tmp_path)

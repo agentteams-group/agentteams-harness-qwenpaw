@@ -569,16 +569,25 @@ class FileSync:
         self._mirror_prefix(remote_prefix, local_dir)
 
     def pull_runtime_config(self, local_path: Path, remote_key: Optional[str] = None) -> bool:
+        from worker_runtime_config import refresh_snapshot
+        from qwenpaw_worker.update import MemberRuntimeConfig
+
         self.ensure_alias()
         key = remote_key or f"{self.remote_prefix}/runtime/runtime.yaml"
-        local_path.parent.mkdir(parents=True, exist_ok=True)
-        result = self._mc("cp", self._object_path(key), str(local_path), check=False)
-        if result.returncode == 0:
-            return True
-        if _looks_like_missing_object_error(result.stderr):
+
+        def fetch(candidate: Path) -> None:
+            result = self._mc("cp", self._object_path(key), str(candidate), check=False)
+            if result.returncode == 0:
+                return
+            if _looks_like_missing_object_error(result.stderr):
+                raise FileNotFoundError(key)
+            raise RuntimeError(f"pull runtime config failed: {_mc_error_message(result)}")
+
+        try:
+            return refresh_snapshot(local_path, fetch, MemberRuntimeConfig.load) is not None
+        except FileNotFoundError:
             logger.info("runtime config not found in storage component=sync key=%s", key)
             return False
-        raise RuntimeError(f"pull runtime config failed: {_mc_error_message(result)}")
 
     def push_paths(self, paths: Iterable[Path]) -> List[str]:
         """Persist selected worker files, raising on the first upload failure."""

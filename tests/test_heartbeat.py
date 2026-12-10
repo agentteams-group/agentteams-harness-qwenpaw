@@ -160,6 +160,21 @@ def test_controller_reporter_rereads_token_file_for_heartbeat(
     assert [request["body"] for request in requests] == ["", ""]
 
 
+def test_worker_heartbeat_reports_skill_hot_reload(monkeypatch: pytest.MonkeyPatch) -> None:
+    server, requests = _start_server({"POST /api/v1/workers/worker-a/ready": (204, None)})
+    monkeypatch.setenv("AGENTTEAMS_AGENT_ROLE", "worker")
+    monkeypatch.setenv("AGENTTEAMS_WORKER_SKILL_HOT_RELOAD", "1")
+    monkeypatch.setenv("AGENTTEAMS_CONTROLLER_URL", f"http://127.0.0.1:{server.server_port}")
+    try:
+        reporter = ControllerHeartbeatReporter.from_env("worker-a")
+        assert reporter.report_heartbeat() is True
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    assert json.loads(requests[0]["body"]) == {"skillHotReload": True}
+
+
 def test_controller_reporter_skips_auth_cluster_header(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
