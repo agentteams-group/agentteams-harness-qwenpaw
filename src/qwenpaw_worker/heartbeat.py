@@ -190,11 +190,14 @@ class ControllerHeartbeatReporter:
         path = f"/api/v1/{self.resource_kind}/{self.worker_name}/{action}"
         body = None
         headers = {}
-        if last_active_at or agent_status:
+        skill_hot_reload = self.resource_kind == "workers" and os.getenv("AGENTTEAMS_WORKER_SKILL_HOT_RELOAD") == "1"
+        if last_active_at or agent_status or skill_hot_reload:
             data: Dict[str, Any] = {}
             if last_active_at:
                 data["lastActiveAt"] = last_active_at
             data.update(_agent_status_report_fields(agent_status))
+            if skill_hot_reload:
+                data["skillHotReload"] = True
             body = json.dumps(data).encode("utf-8")
             headers["Content-Type"] = "application/json"
         token = self.token or _discover_auth_token()
