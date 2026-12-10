@@ -183,6 +183,9 @@ class MessageExecution:
         identity = claim["identity"]
         cp = claim["execution"]["checkpoint"]
         source, text = claim["input"], claim["saved_result"]
+        from leader_room_input import is_leader_intake, quiet_leader_result
+        if is_leader_intake(source) and quiet_leader_result(text):
+            return await asyncio.to_thread(self.matrix.message_complete, identity)
         event_id = await publish_nio_reply(self.channel, source["room_id"], cp, text, identity,
             lambda next_cp: self.matrix.message_checkpoint(identity, next_cp),
             lambda txn: self.channel.send_message_reply(source, text, txn))
@@ -190,6 +193,13 @@ class MessageExecution:
 
     async def finish(self, identity, text):
         turn = self.turns[identity["event_key"]]
+        if turn.get("leader_intake"):
+            from leader_room_input import leader_result
+            text = leader_result(text)
+            if text == "NO_REPLY":
+                await asyncio.to_thread(self.matrix.message_save_reply, identity, "NO_REPLY")
+                await asyncio.to_thread(self.matrix.message_complete, identity)
+                return
         task_context = turn.get("task_context")
         if task_context:
             task = await asyncio.to_thread(self.execution.verify, task_context, finished=True)

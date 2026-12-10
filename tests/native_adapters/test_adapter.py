@@ -26,6 +26,27 @@ def load_plugin():
     return module
 
 
+def test_leader_delegation_links_the_current_room_input(monkeypatch):
+    module = load_plugin()
+    monkeypatch.setitem(sys.modules, "agentscope.middleware", types.SimpleNamespace(MiddlewareBase=object))
+    meta = {"leader_intake": True, "room_id": "!team:test", "event_id": "$source"}
+    ctx = types.SimpleNamespace(request=types.SimpleNamespace(channel_meta=meta), extras={})
+    middleware = module._sanitizer_factory(ctx, None)
+
+    async def send(room):
+        call = types.SimpleNamespace(name="teamharness__message", input={"target": "room:" + room})
+
+        async def handler(**kwargs):
+            yield types.SimpleNamespace(state="success", content=[], arguments=kwargs["tool_call"].input)
+
+        return [item.arguments async for item in middleware.on_acting(None, {"tool_call": call}, handler)][0]
+
+    assert asyncio.run(send("!team:test"))["replyToEventId"] == "$source"
+    assert "replyToEventId" not in asyncio.run(send("!other:test"))
+    meta["leader_intake"] = False
+    assert "replyToEventId" not in asyncio.run(send("!team:test"))
+
+
 class FakeApi:
     def __init__(self):
         self.calls = []
