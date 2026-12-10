@@ -542,6 +542,9 @@ def _sanitizer_factory(_ctx: Any, _agent_config: Any):
         async def on_model_call(self, agent, input_kwargs, next_handler):
             facts = _current_deliveries.get()
             prompt = _workspace_prompt.get()
+            if _ctx is not None and _request_meta(_ctx.request).get("leader_intake"):
+                from leader_room_input import TRIAGE_INSTRUCTIONS
+                prompt = "\n\n".join(filter(None, (prompt, TRIAGE_INSTRUCTIONS)))
             if facts or prompt:
                 from agentscope.message import Msg, TextBlock
 
