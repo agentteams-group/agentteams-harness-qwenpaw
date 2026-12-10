@@ -117,8 +117,7 @@ def test_pull_runtime_config_downloads_controller_projection(tmp_path: Path, mon
 
     def fake_mc(*args, **kwargs):
         commands.append((args, kwargs))
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text("member:\n  runtime: qwenpaw\n", encoding="utf-8")
+        Path(args[2]).write_text("member:\n  runtime: qwenpaw\n", encoding="utf-8")
         return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
 
     monkeypatch.setattr(sync, "_mc", fake_mc)
@@ -126,16 +125,12 @@ def test_pull_runtime_config_downloads_controller_projection(tmp_path: Path, mon
     assert sync.pull_runtime_config(target) is True
 
     assert target.read_text(encoding="utf-8").startswith("member:")
-    assert commands == [
-        (
-            (
-                "cp",
-                "agentteams/agentteams-storage/agents/worker-a/runtime/runtime.yaml",
-                str(target),
-            ),
-            {"check": False},
-        )
-    ]
+    assert len(commands) == 1
+    args, options = commands[0]
+    assert args[:2] == ("cp", "agentteams/agentteams-storage/agents/worker-a/runtime/runtime.yaml")
+    assert Path(args[2]).parent == target.parent
+    assert Path(args[2]) != target
+    assert options == {"check": False}
 
 
 @pytest.mark.parametrize("storage_provider", ["minio", None])

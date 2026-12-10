@@ -1521,6 +1521,13 @@ class RuntimeUpdater:
         if (package_should_apply and package_skills_should_apply) or self._package_skill_warnings:
             self._package_skill_warnings = self._apply_package_skills(applied_package)
         if managed_skills_should_apply:
+            if previous is not None and self.api_client is not None:
+                removed = set(self._managed_skill_names(previous)) - set(self._managed_skill_names(config))
+                package_skills = getattr(self.package_manager, "package_skill_names", None)
+                if removed and applied_package is not None and callable(package_skills):
+                    removed.difference_update(package_skills(applied_package))
+                for name in sorted(removed):
+                    self.api_client.disable_skill(name)
             self._managed_skill_warnings = self._apply_managed_skills(config)
             if not self._managed_skill_warnings:
                 self._applied_managed_skills_identity = managed_skills_identity
