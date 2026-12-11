@@ -155,6 +155,8 @@ async def persist_supplement(channel, ctx, agent, matrix, room, control):
     metadata = {"matrix_room_id": room, "matrix_event_id": control["event_id"]}
     message = UserMsg(control["sender"], text, id="matrix:" + key, metadata=metadata)
     native = agent.state_dict()
+    original = next((row for row in reversed(native["state"]["context"])
+                     if row.get("role") == "user" and row.get("id") != message.id), {})
     if not any(row.get("id") == message.id for row in native["state"]["context"]):
         await agent.observe(message)
         native = agent.state_dict()
@@ -168,3 +170,6 @@ async def persist_supplement(channel, ctx, agent, matrix, room, control):
         raise RecoveryConflict("QwenPaw did not retain the Matrix supplement")
     view = await asyncio.to_thread(matrix.native_input, key)
     await asyncio.to_thread(matrix.native_committed, key, view, ref, Recovery.digest(saved))
+    if continue_progress := getattr(channel, "_continue_progress", None):
+        continue_progress(ctx, room, control, "\n".join(part.get("text", "") for part in original.get("content", [])
+                                                         if part.get("type") == "text"))

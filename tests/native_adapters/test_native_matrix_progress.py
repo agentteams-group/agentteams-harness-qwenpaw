@@ -3,10 +3,31 @@ import asyncio
 import json
 import sys
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 from adapter_fixture import core_source
 sys.path.insert(0, str(core_source() / 'shared/lib'))
+
+
+def test_supplement_feedback_uses_original_run_and_keeps_old_tool_edit():
+    from agentteams_matrix.progress import MatrixProgress
+
+    async def check():
+        send = AsyncMock(return_value=SimpleNamespace(event_id='$tool'))
+        display = MatrixProgress(send, 'same-run')
+        first = {'type': 'tool_call', 'tool_call_id': 'first', 'status': 'running'}
+        await display.publish(first)
+        with patch('runtime_feedback.generate_feedback', new=AsyncMock(return_value='好的，我也会列出隐藏文件。')):
+            display.continue_after('$more', '列出文件', '隐藏文件也一起列')
+            await asyncio.sleep(0)
+        await display.publish({**first, 'status': 'succeeded'}, '$tool')
+        await display.finish()
+        acknowledgement = send.await_args_list[1].args[0]
+        assert acknowledgement['org.agentteams.run']['supplement_ack']
+        assert acknowledgement['body'] == '好的，我也会列出隐藏文件。'
+        assert 'supplement_event_id' not in send.await_args_list[2].args[0]['m.new_content']['org.agentteams.run']
+        assert send.await_args_list[3].args[0]['org.agentteams.run']['supplement_event_id'] == '$more'
+    asyncio.run(check())
 
 
 def test_native_envelope_parallel_tool_results_are_id_correlated_and_display_only():
