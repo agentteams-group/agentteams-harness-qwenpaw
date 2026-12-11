@@ -112,7 +112,12 @@ def main():
     parser.add_argument("--configuration", action="store_true")
     parser.add_argument("--readiness", action="store_true")
     parser.add_argument("--autonomous-check", action="store_true")
+    parser.add_argument("--supplement-feedback", action="store_true")
     args = parser.parse_args()
+    if args.supplement_feedback:
+        from runtime_feedback import run_feedback_command
+        run_feedback_command(configuration)
+        return
     if args.autonomous_check:
         from autonomous_checks import run_model_command
         run_model_command(configuration)

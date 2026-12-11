@@ -1,20 +1,44 @@
 """Display native envelope calls and results without changing model history."""
+import asyncio
 import json
+import logging
 import time
 
 
 from run_progress import progress_value as bounded
+logger = logging.getLogger(__name__)
 
 
 class MatrixProgress:
     def __init__(self, send, run_id):
         self.send, self.run_id, self.calls = send, run_id, {}
         self.closed = False
+        self.segment = None
+        self.supplements = set()
 
-    async def publish(self, block, previous=None):
+    def continue_after(self, event_id, original, text):
+        if event_id in self.supplements:
+            return
+        self.supplements.add(event_id)
+        self.segment = event_id
+        asyncio.create_task(self.feedback(event_id, original, text))
+
+    async def feedback(self, event_id, original, text):
+        from runtime_feedback import continuation_content, generate_feedback
+        try:
+            states = [item['block']['status'] for item in list(self.calls.values())[-4:]]
+            answer = await generate_feedback(original, text, states)
+            if answer:
+                await self.send(continuation_content(self.run_id, event_id, answer))
+        except (OSError, ValueError, RuntimeError):
+            logger.warning("Matrix supplement feedback was unavailable")
+
+    async def publish(self, block, previous=None, *, segment=None):
         content = {'msgtype': 'm.notice', 'body': block.get('tool_name') or '执行过程',
                    'org.agentteams.progress_only': True, 'm.mentions': {'user_ids': []},
                    'org.agentteams.run': {'version': '1', 'run_id': self.run_id, 'blocks': [block]}}
+        if segment:
+            content['org.agentteams.run']['supplement_event_id'] = segment
         if previous:
             content = {**content, 'm.new_content': content,
                        'm.relates_to': {'rel_type': 'm.replace', 'event_id': previous}}
@@ -34,7 +58,8 @@ class MatrixProgress:
                 block = {**previous['block'], 'result': bounded(data.get('output')),
                          'status': 'succeeded' if data.get('state') == 'success' else 'failed',
                          'finished_at': int(time.time() * 1000)}
-                await self.publish(block, previous['event_id'])
+                previous['block'] = block
+                await self.publish(block, previous['event_id'], segment=previous['segment'])
             elif not previous:
                 arguments = data.get('arguments', {})
                 if isinstance(arguments, str):
@@ -45,11 +70,13 @@ class MatrixProgress:
                 block = {'type': 'tool_call', 'tool_call_id': identity, 'tool_name': data['name'],
                          'arguments': bounded(arguments), 'status': 'running',
                          'started_at': int(time.time() * 1000)}
-                self.calls[identity] = {'block': block, 'event_id': await self.publish(block)}
+                segment = self.segment
+                self.calls[identity] = {'block': block, 'event_id': await self.publish(block, segment=segment),
+                                        'segment': segment}
 
     async def finish(self, kind='quiet'):
         if self.closed:
             return
         await self.publish({'type': 'error', 'kind': kind,
-                            'title': {'quiet': '已处理', 'failed': '执行失败', 'cancelled': '已停止'}[kind]})
+                            'title': {'quiet': '已处理', 'failed': '执行失败', 'cancelled': '已停止'}[kind]}, segment=self.segment)
         self.closed = True

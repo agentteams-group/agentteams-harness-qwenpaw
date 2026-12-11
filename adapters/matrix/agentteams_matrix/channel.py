@@ -762,6 +762,24 @@ class AgentTeamsMatrixChannel(BaseChannel):
         async for item in self._stream_matrix_payload(payload):
             yield item
 
+    def _progress_for_run(self, room, run_id):
+        from .progress import MatrixProgress
+        if not hasattr(self, '_native_progress_by_run'):
+            self._native_progress_by_run = {}
+        display = self._native_progress_by_run.get(run_id)
+        if display is None:
+            async def send(content):
+                return await self._room_send_with_retry(room, "m.room.message", content)
+            display = self._native_progress_by_run[run_id] = MatrixProgress(send, run_id)
+        return display
+
+    def _continue_progress(self, ctx, room, control, original):
+        meta = getattr(ctx.request, "channel_meta", {}) or {}
+        if _is_assistant_turn(meta) or not meta.get("event_id"):
+            return
+        run_id = meta.get("org.agentteams.run_id") or _run_id(room, meta["event_id"], meta.get("task_execution"))
+        self._progress_for_run(room, run_id).continue_after(control["event_id"], original, control["body"])
+
     async def _stream_matrix_payload(self, payload: Any):
         meta = payload.get('meta', {}) if isinstance(payload, dict) else {}
         run_id = meta.get('org.agentteams.run_id') or _run_id(meta.get('room_id'), meta.get('event_id'), meta.get('task_execution'))
@@ -4930,17 +4948,10 @@ class AgentTeamsMatrixChannel(BaseChannel):
             # show_tool_results disabled: tool output is never rendered to the room.
             return
         if self._is_tool_call_message(message_type) or self._is_tool_output_message(message_type):
-            from .progress import MatrixProgress
             await self._ensure_thread_root(to_handle, send_meta)
             await self._flush_pending_final_message_to_thread(to_handle, send_meta)
-            display = send_meta.get("_matrix_native_progress")
-            if display is None:
-                async def send(content):
-                    return await self._room_send_with_retry(to_handle, "m.room.message", content)
-                display = send_meta["_matrix_native_progress"] = MatrixProgress(send, send_meta["org.agentteams.run_id"])
-                if not hasattr(self, '_native_progress_by_run'):
-                    self._native_progress_by_run = {}
-                self._native_progress_by_run[display.run_id] = display
+            display = self._progress_for_run(to_handle, send_meta["org.agentteams.run_id"])
+            send_meta["_matrix_native_progress"] = display
             try:
                 await display.tool(event, finished=self._is_tool_output_message(message_type))
             except Exception:
