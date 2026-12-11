@@ -1007,6 +1007,7 @@ def _skip_background_push(rel: Path, workspace_prompt: bool = False) -> bool:
     excluded_prefixes = (
         "credentials",
         "runtime",
+        "skills",  # Controller-distributed packages mirrored into the native workspace.
         "shared",
         "global-shared",
         ".qwenpaw/workspaces/default/shared",
