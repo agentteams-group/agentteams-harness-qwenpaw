@@ -1416,3 +1416,24 @@ def test_matrix_control_command_requires_mention_in_group() -> None:
     asyncio.run(channel._on_room_event(_FakeInboundRoom(), _matrix_event("/approve")))
 
     assert len(channel.enqueued) == 0
+
+
+def test_managed_reasoning_stream_updates_one_event_and_flushes_the_final_text():
+    module, channel = _make_thread_channel()
+    meta = {"message_execution": True, "event_id": "$input"}
+    args = (None, "!room:hs.local", SimpleNamespace(id="one"), meta, "reasoning")
+    asyncio.run(channel.on_streaming_start(*args))
+    asyncio.run(channel.on_streaming_delta(*args, accumulated_text="first"))
+    asyncio.run(channel.on_streaming_delta(*args, accumulated_text="throttled"))
+    assert len(channel._client.sent) == 1
+    meta[module._MATRIX_STREAMING_REASONING_LAST_EDIT_KEY] = -10
+    asyncio.run(channel.on_streaming_delta(*args, accumulated_text="later"))
+    asyncio.run(channel.on_streaming_end(*args, accumulated_text="final"))
+    first, update, end = [item[2] for item in channel._client.sent]
+    assert first["org.agentteams.run"]["blocks"][0]["isStreaming"]
+    for row, text, streaming in [(update, "later", True), (end, "final", False)]:
+        assert row["m.relates_to"] == {"rel_type": "m.replace", "event_id": "$sent1"}
+        content = row["m.new_content"]
+        assert content["org.agentteams.progress_only"]
+        assert content["org.agentteams.run"]["blocks"] == [
+            {"type": "thinking", "content": text, "isStreaming": streaming}]

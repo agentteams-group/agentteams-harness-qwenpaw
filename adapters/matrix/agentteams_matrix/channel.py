@@ -4252,6 +4252,8 @@ class AgentTeamsMatrixChannel(BaseChannel):
         to_handle: str,
         send_meta: Dict[str, Any],
         text: str,
+        *,
+        streaming: bool = False,
     ) -> Optional[str]:
         thread_root = (
             send_meta.get(_MATRIX_THREAD_META_KEY)
@@ -4263,6 +4265,12 @@ class AgentTeamsMatrixChannel(BaseChannel):
         meta = self._with_thread_relation_meta(send_meta, thread_root)
         meta["_matrix_completed_reasoning"] = True
         content = self._matrix_text_content(to_handle, text, meta, "m.notice")
+        if streaming and "org.agentteams.run" in content:
+            content["org.agentteams.run"]["blocks"][0]["isStreaming"] = True
+        previous = send_meta.get(_MATRIX_STREAMING_REASONING_EVENT_ID_KEY)
+        if previous:
+            content = {**content, "m.new_content": content,
+                       "m.relates_to": {"rel_type": "m.replace", "event_id": previous}}
         try:
             resp = await self._room_send_with_retry(
                 to_handle,
@@ -5033,6 +5041,7 @@ class AgentTeamsMatrixChannel(BaseChannel):
         if stream_type == "reasoning":
             send_meta.pop(_MATRIX_STREAMING_REASONING_EVENT_ID_KEY, None)
             send_meta.pop(_MATRIX_STREAMING_REASONING_LAST_EDIT_KEY, None)
+            send_meta.pop("_matrix_reasoning_preview", None)
             stream_id = getattr(event, "id", None)
             if stream_id:
                 send_meta[_MATRIX_STREAMING_REASONING_STREAM_ID_KEY] = stream_id
@@ -5050,8 +5059,22 @@ class AgentTeamsMatrixChannel(BaseChannel):
         stream_type: str,
         accumulated_text: str = "",
     ) -> None:
-        del request, to_handle, event, send_meta, stream_type, accumulated_text
-        return
+        if (stream_type != "reasoning" or not self.show_thinking or _is_assistant_turn(send_meta)
+                or not (send_meta.get("message_execution") or send_meta.get("task_execution"))
+                or not accumulated_text.strip()):
+            return
+        now = time.monotonic()
+        last = send_meta.get(_MATRIX_STREAMING_REASONING_LAST_EDIT_KEY)
+        if last is not None and now - last < 2:
+            return
+        from run_progress import progress_text
+        send_meta[_MATRIX_STREAMING_REASONING_LAST_EDIT_KEY] = now
+        event_id = await self._send_streaming_thread_text(
+            to_handle, send_meta, "Thinking:\n\n" + progress_text(accumulated_text.strip()), streaming=True,
+        )
+        if event_id:
+            send_meta.setdefault(_MATRIX_STREAMING_REASONING_EVENT_ID_KEY, event_id)
+            send_meta["_matrix_reasoning_preview"] = accumulated_text
 
     async def on_streaming_end(
         self,
@@ -5070,8 +5093,11 @@ class AgentTeamsMatrixChannel(BaseChannel):
             if self.show_thinking and not _is_assistant_turn(send_meta):
                 await self._ensure_thread_root(to_handle, send_meta)
                 if not text:
-                    text = self._text_from_message_event(event)
+                    text = self._text_from_message_event(event) or send_meta.get("_matrix_reasoning_preview")
                 if text:
+                    if send_meta.get("message_execution") or send_meta.get("task_execution"):
+                        from run_progress import progress_text
+                        text = progress_text(text)
                     text = f"Thinking:\n\n{text}"
                     await self._send_streaming_thread_text(
                         to_handle,
@@ -5080,6 +5106,7 @@ class AgentTeamsMatrixChannel(BaseChannel):
                     )
             send_meta.pop(_MATRIX_STREAMING_REASONING_EVENT_ID_KEY, None)
             send_meta.pop(_MATRIX_STREAMING_REASONING_LAST_EDIT_KEY, None)
+            send_meta.pop("_matrix_reasoning_preview", None)
             send_meta.pop(_MATRIX_STREAMING_REASONING_STREAM_ID_KEY, None)
             return
 
