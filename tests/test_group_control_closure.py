@@ -41,3 +41,26 @@ def test_group_completion_requeues_only_supplements_not_attempted(monkeypatch, w
         group.close.assert_called_once_with("completed")
 
     asyncio.run(check())
+
+
+@pytest.mark.parametrize("path", [None, "/cache/photo.png"])
+def test_group_media_precedes_native_steer_and_receipt(monkeypatch, path):
+    async def check():
+        control = {"action": "steer", "event_id": "$photo", "key": "media", "body": "inspect this",
+                   "kind": "image", "mxc_url": "mxc://server/photo", "filename": "photo.png"}
+        group = Mock(scope={"room": "!room:test"})
+        channel = SimpleNamespace(_group_runs={"A": (group, [control])},
+                                  _download_mxc=AsyncMock(return_value=path))
+        persist = AsyncMock()
+        monkeypatch.setattr(group_controls, "persist_supplement", persist)
+        await group_controls.before_reasoning(channel, {"event_key": "A"}, None, None)
+        if path:
+            assert path in persist.await_args.args[-1]["body"]
+            assert "inspect this" in persist.await_args.args[-1]["body"]
+            group.settle.assert_called_once_with(control, "accepted")
+        else:
+            persist.assert_not_awaited()
+            assert "native_attempted" not in control
+            group.settle.assert_called_once_with(control, "rejected", "run_ending")
+
+    asyncio.run(check())

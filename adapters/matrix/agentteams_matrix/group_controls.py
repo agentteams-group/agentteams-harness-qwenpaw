@@ -41,7 +41,7 @@ async def stream(channel, payload, native, message_run):
     from group_matrix import GroupRun
     if not task:
         group = await asyncio.to_thread(GroupRun.start, "qwenpaw", meta["room_id"],
-                                        meta.get("sender_id"), message_run)
+                                        meta.get("sender_id"), message_run, steer_media=True)
     if not group and not task:
         async for item in native:
             yield item
@@ -63,7 +63,7 @@ async def stream(channel, payload, native, message_run):
         while not done.is_set():
             if not group:
                 group = await asyncio.to_thread(GroupRun.start, "qwenpaw", meta["room_id"],
-                                                meta.get("sender_id"), message_run, task=task)
+                                                meta.get("sender_id"), message_run, task=task, steer_media=True)
                 if group:
                     channel._group_runs[key] = (group, pending)
                 else:
@@ -133,8 +133,16 @@ async def before_reasoning(channel, identity, ctx, agent):
     group, pending = state
     while pending:
         control = pending[0]
+        source = control
+        if control.get("kind") in {"image", "file"}:
+            path = await channel._download_mxc(control["mxc_url"], control["filename"])
+            if not path:
+                await asyncio.to_thread(group.settle, control, "rejected", "run_ending")
+                pending.pop(0)
+                continue
+            source = {**control, "body": f"{control['body']}\nMatrix attachment: {path}"}
         control["native_attempted"] = True
-        await persist_supplement(channel, ctx, agent, group.ledger, group.scope["room"], control)
+        await persist_supplement(channel, ctx, agent, group.ledger, group.scope["room"], source)
         await asyncio.to_thread(group.settle, control, "accepted")
         pending.pop(0)
 

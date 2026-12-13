@@ -613,7 +613,7 @@ class AgentTeamsMatrixChannel(BaseChannel):
                 "msgtype": "m.notice", "body": text, "org.agentteams.progress_only": True,
                 DIRECT_EXECUTION_KEY: {
                     "run_id": run_id, "status": status,
-                    "capabilities": ["stop", "steer"],
+                    "capabilities": ["stop", "steer", "steer_media"],
                     "steering_mode": "native" if self._managed_sync and self._managed_sync.messages else "restart",
                     **({"message_id": message_id} if message_id else {}),
                 },
@@ -639,6 +639,8 @@ class AgentTeamsMatrixChannel(BaseChannel):
             await self._send_plain_text(room_id, "执行控制仅支持一对一对话。")
             return True
         text = self._extract_query_from_payload(payload).strip()
+        if path := meta.get("steer_attachment"):
+            text = f"{event.body}\nMatrix attachment: {path}"
         if control["action"] == "steer" and not text:
             return True
         run = self._direct_runs.get(room_id)
@@ -3519,13 +3521,14 @@ class AgentTeamsMatrixChannel(BaseChannel):
             return
 
         content_parts: list[Any] = []
+        local_path = None
 
         if mxc_url:
             # Use the body as filename, fall back to a safe default.
             # Strip leading '$' from Matrix event IDs to avoid URI encoding
             # issues ($→%24 breaks agentscope's image extension check).
             eid = event.event_id[:8].lstrip("$")
-            filename = body or f"matrix_media_{eid}"
+            filename = (getattr(event, "source", {}) or {}).get("content", {}).get("filename") or body or f"matrix_media_{eid}"
             filename = f"{eid}_{filename}"
             local_path = await self._download_mxc(mxc_url, filename)
             if local_path:
@@ -3637,6 +3640,12 @@ class AgentTeamsMatrixChannel(BaseChannel):
                 key = input_key or await self._task_execution.accept_input(room_id, event, "message")
                 payload["meta"]["shared_input_keys"] = [key]
                 if await self._task_execution.supplement(room_id, event, key):
+                    return
+            if local_path and DIRECT_CONTROL_KEY in (getattr(event, "source", {}) or {}).get("content", {}):
+                payload["meta"]["steer_attachment"] = local_path
+                if await self._handle_direct_control(payload, event):
+                    if turn and not payload["meta"].get("direct_supplement_queued"):
+                        await asyncio.to_thread(self._task_execution.matrix.message_cancel, turn["identity"])
                     return
             self._enqueue_matrix_input(payload, turn)
             if not is_dm and not is_thread_event:

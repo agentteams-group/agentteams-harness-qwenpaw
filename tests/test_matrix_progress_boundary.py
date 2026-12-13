@@ -130,7 +130,8 @@ def test_group_supplements_keep_both_event_ids_and_the_current_request():
     asyncio.run(run())
 
 
-def test_direct_supplement_waits_for_the_current_tool_checkpoint():
+@pytest.mark.parametrize("attachment", [None, "/workspace/photo.jpg"])
+def test_direct_supplement_waits_for_the_current_tool_checkpoint(attachment):
     from nio import JoinedMembersResponse
     from worker_matrix_state import matrix_event_key
 
@@ -154,7 +155,13 @@ def test_direct_supplement_waits_for_the_current_tool_checkpoint():
     payload = {"meta": {"room_id": room, "sender_id": sender, "is_dm": True,
                         "event_id": "$supplement", "shared_input_keys": ["supplement-key"]}}
 
+    expected = "Keep this request too"
+    if attachment:
+        event.body = "Check the photo"
+        payload["meta"]["steer_attachment"] = attachment
+        expected = f"Check the photo\nMatrix attachment: {attachment}"
     assert asyncio.run(channel._handle_direct_control(payload, event)) is True
+    assert original["direct_supplements"]["supplement-key"]["body"] == expected
     assert payload["meta"]["direct_supplement_queued"]
     assert original["direct_supplements"]["supplement-key"]["event_id"] == "$supplement"
     matrix.message_cancel.assert_not_called()
