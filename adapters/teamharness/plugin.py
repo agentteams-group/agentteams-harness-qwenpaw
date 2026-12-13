@@ -1045,8 +1045,13 @@ async def _prepare_public_task_event(ctx: Any, event: dict) -> None:
     common = _task_context_module()
     prepared = {"planning": sorted(_planning_tasks.get())} if kind == "handoff" else {}
     if kind != "handoff":
-        task_id = event.get("main_task_id") if kind == "main_task_ready" else event.get("task_id")
-        result = await _prepare_task_context(ctx, "begin" if kind == "task_assigned" else "get", task_id)
+        if kind == "main_task_ready":
+            # The public MCP tool returns a node page. Verify all submissions
+            # against the full CLI snapshot before projecting the model context.
+            result = await asyncio.to_thread(_native_module().task_cli.run, {"action": "get", "taskId": event["main_task_id"]})
+            _record_phase_error(result)
+        else:
+            result = await _prepare_task_context(ctx, "begin" if kind == "task_assigned" else "get", event.get("task_id"))
         if (_phase_retry.get() or {}).get("failed"):
             return
         prepared = common.prepare(kind, event, result)

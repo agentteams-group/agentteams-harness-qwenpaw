@@ -60,7 +60,10 @@ class NativePublicContextTest(unittest.TestCase):
             class Session:
                 async def call_tool(self, name, arguments, **kwargs):
                     calls.append((arguments["action"], arguments["taskId"]))
-                    return mcp.types.CallToolResult(content=[mcp.types.TextContent(type="text", text=json.dumps(result))])
+                    page = {"task": {"id": "main", "kind": "main", "status": "in_progress",
+                                     "nodeCount": 1, "nodes": result["task"].get("nodes", [])}}
+                    payload = page if kind == "main_task_ready" else result
+                    return mcp.types.CallToolResult(content=[mcp.types.TextContent(type="text", text=json.dumps(payload))])
             async def forbidden():
                 raise AssertionError("legacy or Shell tool invoked")
             domain_rule = "Keep independent review and testing separate; only the developer publishes."
@@ -76,11 +79,16 @@ class NativePublicContextTest(unittest.TestCase):
             ctx = SimpleNamespace(request=SimpleNamespace(channel_meta=meta), agent=agent, extras={}, inject_context=lambda text, **kw: texts.append(text))
             try:
                 with patch.dict(os.environ, {"AGENTTEAMS_AGENT_ROLE": "worker" if kind == "task_assigned" else "leader"}), patch.object(plugin, "_controller_json", return_value=receipt) as backend, patch.object(plugin._phase_module(), "notify", new=AsyncMock(return_value={"active": True, "pending_task_ids": ["main"]})) as lifecycle:
-                    self.assertFalse(await plugin._manager_report_context(ctx))
+                    with patch.object(plugin._native_module().task_cli, "run", return_value=result) as read:
+                        self.assertFalse(await plugin._manager_report_context(ctx))
+                    if kind == "main_task_ready":
+                        read.assert_called_once_with({"action": "get", "taskId": "main"})
+                    else:
+                        read.assert_not_called()
                 self.assertEqual(backend.call_count, 1)
                 if kind == "task_assigned": lifecycle.assert_not_awaited()
                 else: lifecycle.assert_awaited_once_with("event-1", "$current", "begin")
-                self.assertEqual(calls, [] if kind == "handoff" else [("begin", "t1")] if kind == "task_assigned" else [("get", "main" if kind == "main_task_ready" else "t1")])
+                self.assertEqual(calls, [] if kind in {"handoff", "main_task_ready"} else [("begin", "t1")] if kind == "task_assigned" else [("get", "t1")])
                 names = {tool["function"]["name"] for tool in await toolkit.get_tool_schemas()}
                 self.assertIn("mcp__teamharness__task", names)
                 self.assertIn("Skill", names)
