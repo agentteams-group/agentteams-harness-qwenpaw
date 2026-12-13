@@ -134,11 +134,6 @@ RUN --mount=type=cache,target=/root/.cache/pip,sharing=locked \
         --index-url "${PIP_INDEX_URL}" \
         --trusted-host "$(echo ${PIP_INDEX_URL} | sed -E 's|^https?://||;s|/.*||')" \
         "${QWENPAW_PIP_SPEC}" \
-    && /opt/venv/qwenpaw/bin/pip install \
-        --retries 5 \
-        --timeout "${PIP_TIMEOUT}" \
-        --index-url "${PIP_INDEX_URL}" \
-        --trusted-host "$(echo ${PIP_INDEX_URL} | sed -E 's|^https?://||;s|/.*||')" \
         /tmp/qwenpaw-worker/
 
 RUN /opt/venv/qwenpaw/bin/pip install \

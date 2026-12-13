@@ -22,6 +22,17 @@ def test_worker_and_image_target_qwenpaw_2_2_0() -> None:
     assert "ARG QWENPAW_PIP_SPEC=qwenpaw==2.2.2.post1" in dockerfile
 
 
+def test_image_resolves_the_pinned_mcp_dependencies_with_qwenpaw() -> None:
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    dependencies = set(project["project"]["dependencies"])
+    assert {"fastmcp==3.4.11", "mcp==1.30.0", "pydantic==2.14.4"} <= dependencies
+
+    dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8").replace("\\\n", " ")
+    install = next(line for line in dockerfile.splitlines() if '"${QWENPAW_PIP_SPEC}"' in line)
+    assert install.count("pip install") == 1
+    assert "/tmp/qwenpaw-worker/" in install
+
+
 def test_runtime_uses_public_qwenpaw_extension_points_only() -> None:
     sources = "\n".join(
         path.read_text(encoding="utf-8")
