@@ -170,6 +170,15 @@ def _canonical_module():
     return importlib.import_module(package + '.task_canonical')
 
 
+def _creation_hint(sources: list[dict]) -> str:
+    if len(sources) == 1:
+        return ("For task create, the framework binds this message automatically. "
+                "Omit inputId and relatedInputIds. Never reuse earlier turns' references.")
+    refs = [{key: source[key] for key in ("inputId", "eventId")} for source in sources]
+    return ("For task create choose only from the current inputs. Use relatedInputIds only for amendments.\n"
+            "[Task input references]\n" + json.dumps(refs))
+
+
 def _record_phase_error(result: Any) -> None:
     phase = _phase_retry.get()
     if phase is not None and isinstance(result, dict) and result.get("ok") is False and result.get("retryable") is True:
@@ -378,6 +387,9 @@ def _sanitizer_factory(_ctx: Any, _agent_config: Any):
                     return
             self._finished_phase_receipt = "\n\n".join([fact, *[entry["fact"] for entry in extra]])
             self._finished_phase_display = _native_module().terminal_display(action, args, result) or "NO_REPLY"
+            phase = _phase_retry.get()
+            if phase and phase.get("closure") and action == "complete":
+                phase["settled"] = True
 
         def _record_intake_outcome(self, event_id: str, outcome: str) -> None:
             if os.getenv("AGENTTEAMS_OTEL_ENABLED", "").lower() != "true":
@@ -531,6 +543,10 @@ def _sanitizer_factory(_ctx: Any, _agent_config: Any):
                 # A final model response has admitted and interpreted the
                 # refreshed inputs. Native session persistence saves this fact.
                 from agentscope.message import Msg
+                phase = _phase_retry.get()
+                if phase and phase.get("closure") and isinstance(item, Msg) and item.role == "assistant":
+                    phase["silent"] = ((item.get_text_content() or "").strip() in {"", "NO_REPLY"}
+                                       and not item.get_content_blocks("tool_call"))
                 if (getattr(self, "_refreshed_inputs", set())
                         and isinstance(item, Msg) and getattr(item, "role", None) == "assistant"
                         and isinstance(middle, dict)):
@@ -576,8 +592,8 @@ def _sanitizer_factory(_ctx: Any, _agent_config: Any):
                     checks.append(check)
                     self._intake_context_checks = checks
                     trace.get_current_span().set_attribute("agentteams.task.intake_checks", json.dumps(checks, separators=(",", ":")))
-                    if (check["currentSystemContractPresent"] and check["providedInputs"]
-                            == check["userSourceMarkers"] == check["visibleInputReferences"]):
+                    if (check["currentSystemContractPresent"] and check["providedInputs"] == check["userSourceMarkers"]
+                            and (len(sources) == 1 or check["providedInputs"] == check["visibleInputReferences"])):
                         spans = [trace.get_current_span()]
                         try:
                             import at_telemetry
@@ -1178,6 +1194,7 @@ async def _manager_report_context(ctx: Any) -> bool:
             admission = await _phase_module().notify(phase["id"], native_id, "begin")
             if admission.get("active") is not True:
                 return True
+            phase["closure"] = api_event["kind"] == "main_task_ready"
             if api_event.get("kind") == "handoff":
                 _planning_tasks.set(frozenset(admission["pending_task_ids"]))
         await _prepare_public_task_event(ctx, api_event)
@@ -1334,8 +1351,8 @@ async def _manager_report_context(ctx: Any) -> bool:
             if len(remaining) != len(current):
                 ctx.inject_context("Some supplied messages were already interpreted through a verified Task input refresh. Do not apply them again: " + json.dumps([s["inputId"] for s in current if seen.get(s["eventId"])]), source="teamharness_handled_inputs")
             sources.extend(remaining)
-            ctx.inject_context("[Task input references]\n" + json.dumps([{key: s[key] for key in ("inputId", "eventId")} for s in sources]),
-                               source="teamharness_creation_inputs")
+            if sources:
+                ctx.inject_context(_creation_hint(sources), source="teamharness_creation_inputs")
         if sender in human_ids or sources:
             if sender in human_ids:
                 ctx.extras.setdefault("requester_route_token", _requester_route.set({"channel": "matrix", "target_session": _room_id(ctx.request), "target_user": sender}))
@@ -1445,7 +1462,8 @@ def _register_coordination_hook(api: Any) -> None:
             token = ctx.extras.pop("phase_retry_token", None)
             if token is not None:
                 _phase_retry.reset(token)
-                if phase and (phase.get("failed") or _phase_module().retryable_error(getattr(ctx, "error", None))):
+                if (phase and not phase.get("settled") and
+                        (phase.get("failed") or phase.get("silent") or _phase_module().retryable_error(getattr(ctx, "error", None)))):
                     job = asyncio.create_task(_phase_module().notify(phase["id"], phase["native_id"], "retry"))
                     _phase_jobs.add(job)
                     def finished(task):

@@ -3882,13 +3882,15 @@ def test_runtime_updater_subagent_model_missing_endpoint_degrades(
     assert any("subagent model endpoint unavailable" in rec.message for rec in caplog.records)
 
 
-@pytest.mark.parametrize('declared, native_env, expected', [
-    (None, None, None),
-    (None, 'OpenAIResponseModel', 'OpenAIResponseModel'),
-    ('OpenAIChatModel', 'OpenAIResponseModel', 'OpenAIChatModel'),
+@pytest.mark.parametrize('alias, declared, native_env, expected', [
+    ('managed-model', None, None, None),
+    ('route/gpt-6.3-astra', None, None, 'OpenAIResponseModel'),
+    ('gpt-6.3-astra', None, 'OpenAIChatModel', 'OpenAIChatModel'),
+    ('managed-model', None, 'OpenAIResponseModel', 'OpenAIResponseModel'),
+    ('gpt-6.3-astra', 'OpenAIChatModel', 'OpenAIResponseModel', 'OpenAIChatModel'),
 ])
 def test_managed_protocol_uses_declaration_or_native_parameter_without_forcing_chat(
-    tmp_path, monkeypatch, declared, native_env, expected,
+    tmp_path, monkeypatch, alias, declared, native_env, expected,
 ):
     if native_env is None:
         monkeypatch.delenv('QWENPAW_CHAT_MODEL', raising=False)
@@ -3897,7 +3899,7 @@ def test_managed_protocol_uses_declaration_or_native_parameter_without_forcing_c
     config = _config(tmp_path)
     api = _FakeQwenPawApi()
     updater = _runtime_updater(config=config, api_client=api, package_manager=_NoopPackageManager())
-    model = {'providerId': 'agentteams-gateway', 'model': 'managed-model'}
+    model = {'providerId': 'agentteams-gateway', 'model': alias}
     if declared is not None:
         model['chatModel'] = declared
     updater._apply_model(MemberRuntimeConfig(path=config.runtime_config_path, raw={'desired': {'model': model}}))

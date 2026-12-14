@@ -10,6 +10,7 @@ import logging
 import os
 from pathlib import Path
 import subprocess
+import time
 from types import SimpleNamespace
 from urllib.parse import quote
 
@@ -252,6 +253,38 @@ class SessionReceiptMiddleware(MiddlewareBase):
         if turn.get("group_stopping"):
             raise asyncio.CancelledError
         return messages.matrix, turn
+
+    async def on_compress_context(self, agent, input_kwargs, next_handler):
+        from qwenpaw.agents.middlewares import MemoryMiddleware
+        from agentteams_matrix.channel import _is_assistant_turn, _run_id
+
+        meta = getattr(self.ctx.request, "channel_meta", None) or {}
+        room = meta.get("room_id")
+        if not room or not meta.get("event_id") or meta.get("leader_intake") or _is_assistant_turn(meta):
+            return await next_handler(**input_kwargs)
+        # QwenPaw invokes this hook before every reasoning step, including
+        # below-threshold checks. Only report a native eviction/fold or error.
+        before = MemoryMiddleware._compression_state(agent)
+        started = int(time.time() * 1000)
+        failed = True
+        try:
+            await next_handler(**input_kwargs)
+            failed = False
+        finally:
+            try:
+                if failed or MemoryMiddleware._did_compress_context(agent, before):
+                    channel = await self.ctx.workspace.channel_manager.get_channel("agentteams_matrix")
+                    if channel.show_tool_calls:
+                        run = meta.get("org.agentteams.run_id") or _run_id(room, meta["event_id"], meta.get("task_execution"))
+                        progress = channel._progress_for_run(room, run)
+                        await progress.publish({
+                            "type": "tool_call", "tool_call_id": f"context-{started}",
+                            "tool_name": "context_compaction", "arguments": {},
+                            "status": "failed" if failed else "succeeded",
+                            "started_at": started, "finished_at": int(time.time() * 1000),
+                        }, segment=progress.segment)
+            except Exception:
+                logger.warning("Matrix context progress delivery failed", exc_info=True)
 
     async def on_reasoning(self, agent, input_kwargs, next_handler):
         identity = (getattr(self.ctx.request, "channel_meta", {}) or {}).get("task_execution")

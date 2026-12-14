@@ -26,7 +26,10 @@ def configuration():
             return native_configuration(home)
         key_env = doc.get("credentials", {}).get("gatewayKeyEnv", "AGENTTEAMS_WORKER_GATEWAY_KEY")
         key = os.getenv(key_env, "").strip() or binding.get("gatewayKey", "")
-        return binding["gatewayUrl"], key, binding["model"], WIRE
+        protocol = binding.get("chatModel") or binding.get("chat_model") or os.getenv("QWENPAW_CHAT_MODEL")
+        if not protocol and binding["model"].rsplit("/", 1)[-1].lower().startswith("gpt-6."):
+            protocol = "OpenAIResponseModel"
+        return binding["gatewayUrl"], key, binding["model"], "responses" if protocol == "OpenAIResponseModel" else WIRE
     return native_configuration(home)
 
 
@@ -71,6 +74,8 @@ def check(config):
     headers = {"Authorization": "Bearer " + key, "Content-Type": "application/json"}
     payload = {"model": model, "messages": [{"role": "user", "content": "Reply with one word: ok"}], "max_tokens": 256, "stream": False}
     suffix = "/chat/completions"
+    if wire == "chat" and model.rsplit("/", 1)[-1].lower().startswith("gpt-"):
+        payload["max_completion_tokens"] = payload.pop("max_tokens")
     if wire == "messages":
         suffix = "/messages"
         headers["anthropic-version"] = "2023-06-01"

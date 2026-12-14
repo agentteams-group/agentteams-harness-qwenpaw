@@ -3,9 +3,11 @@
 
 class AgentTeamsMatrixPlugin:
     def register(self, api):
+        from .agentteams_matrix.chat_context import router
         from .agentteams_matrix.channel import AgentTeamsMatrixChannel
         from .agentteams_matrix.session_receipts import session_receipt_middleware
 
+        api.register_http_router(router, prefix="/v1/chat")
         api.register_middleware(session_receipt_middleware, priority=20)
 
         api.register_channel(

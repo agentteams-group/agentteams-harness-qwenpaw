@@ -1793,7 +1793,7 @@ class RuntimeUpdater:
             ),
             "chat_model": _string(
                 model.get("chatModel") or model.get("chat_model") or os.getenv("QWENPAW_CHAT_MODEL")
-            ) or None,
+            ) or ("OpenAIResponseModel" if model_name.rsplit("/", 1)[-1].lower().startswith("gpt-6.") else None),
             "supports_image": supports_image_val,
             "supports_video": supports_video_val,
             "supports_multimodal": supports_multimodal_val,

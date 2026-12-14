@@ -1013,8 +1013,9 @@ class AgentTeamsMatrixChannel(BaseChannel):
         key = (*session, event_id)
         if key not in deliveries:
             room = (request.channel_meta or {}).get("room_id")
-            lock_key = ("matrix-room", room) if room else session
-            lock = tracker._agentteams_matrix_delivery_locks.setdefault(lock_key, asyncio.Lock())
+            from .chat_context import room_control
+            control = room_control(tracker, room) if room else None
+            lock = control.lock if control else tracker._agentteams_matrix_delivery_locks.setdefault(session, asyncio.Lock())
 
             async def deliver() -> None:
                 async with lock:
@@ -1034,7 +1035,14 @@ class AgentTeamsMatrixChannel(BaseChannel):
                         await asyncio.gather(asyncio.shield(active[chat.id]), return_exceptions=True)
                     current = manager.get_loaded_agent(workspace.agent_id)
                     channel = await current.channel_manager.get_channel(self.channel)
-                    await BaseChannel._consume_with_tracker(channel, request, payload)
+                    if control:
+                        control.active = session
+                        control.failed = False
+                    try:
+                        await BaseChannel._consume_with_tracker(channel, request, payload)
+                    finally:
+                        if control:
+                            control.active = None
 
             deliveries[key] = asyncio.create_task(deliver())
             # Retain recent completed IDs for overlapping sync clients only;

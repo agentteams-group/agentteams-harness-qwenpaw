@@ -312,7 +312,8 @@ def test_leader_intake_uses_only_own_team_admin_without_global_human_registry(mo
             sources = plugin._creation_sources.get()
             assert len(sources) == 1 and sources[0]['userId'] == expected
             assert sources[0]['eventId'] == '$request'
-            assert any(sources[0]['inputId'] in text for text in contexts)
+            assert any('Omit inputId and relatedInputIds' in text for text in contexts)
+            assert all(sources[0]['inputId'] not in text for text in contexts)
             assert [call.args[0] for call in toolkit.remove_tool.call_args_list] == [
                 'teamharness__taskflow', 'teamharness__projectflow']
         finally:

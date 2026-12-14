@@ -82,9 +82,11 @@ def scratch_runtime(working_dir: Path):
 def load_plugins(plugins_root: Path, expected_id: str, working_dir: Path) -> Dict:
     """Run the real loader against *plugins_root* and return its records."""
     with scratch_runtime(working_dir):
+        from fastapi import FastAPI
         from qwenpaw.plugins.loader import PluginLoader
 
         loader = PluginLoader([plugins_root])
+        loader.registry.set_plugin_http_app(FastAPI())
         # Pass explicit configs to bypass load_config(): the smoke must not
         # read or create any user configuration.
         return asyncio.run(loader.load_all_plugins(configs={expected_id: {}}))
