@@ -85,6 +85,8 @@ export AGENTTEAMS_AGENT_HOME="${WORKER_HOME}"
 
 # Set QWENPAW_WORKING_DIR before starting; QwenPaw reads it during config/plugin setup.
 export QWENPAW_WORKING_DIR="${WORKER_HOME}/.qwenpaw"
+# Matrix receipts may run before the first tool call loads TeamHarness.
+export AGENTTEAMS_PLUGIN_DIR="${AGENTTEAMS_PLUGIN_DIR:-${QWENPAW_WORKING_DIR}/plugins/teamharness/teamharness}"
 export AGENT_WORKSPACE="${QWENPAW_WORKING_DIR}/workspaces/default"
 export QWENPAW_SECRET_DIR="${QWENPAW_SECRET_DIR:-${QWENPAW_WORKING_DIR}.secret}"
 export QWENPAW_RUNNING_IN_CONTAINER=true

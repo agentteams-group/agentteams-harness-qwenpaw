@@ -52,6 +52,7 @@ WORKER_TMPL = r"""#!/bin/bash
 # fake qwenpaw-worker: the served version is driven by files in $D.
 D="{d}"
 trap 'exit 0' TERM
+echo "$AGENTTEAMS_PLUGIN_DIR" > "$D/plugin-dir"
 echo "$$" > "$D/worker.pid"
 V="$(cat "$D/installed-version" 2>/dev/null)"
 if [ "$V" = "2.2.2" ] && [ -f "$D/broken-new" ]; then
@@ -170,6 +171,17 @@ def _calls(d: Path) -> list:
     if not path.exists():
         return []
     return path.read_text().split()
+
+
+def test_worker_resolves_installed_teamharness_for_task_receipts(tmp_path):
+    (tmp_path / "installed-version").write_text("2.2.2")
+    proc = _start(tmp_path)
+    try:
+        _wait_until(lambda: (tmp_path / "worker.pid").exists(), what="worker startup")
+        expected = tmp_path / "home/.qwenpaw/plugins/teamharness/teamharness"
+        assert (tmp_path / "plugin-dir").read_text().strip() == str(expected)
+    finally:
+        _cleanup(proc)
 
 
 def test_recovery_full_chain_success(tmp_path):
