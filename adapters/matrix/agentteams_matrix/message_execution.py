@@ -84,9 +84,27 @@ class MessageExecution:
         if key in self.turns:
             return None
         entry = await asyncio.to_thread(self.matrix.message, key)
-        if entry["recovery"] in {"backfill", "verify"}:
+        if entry["recovery"] == "backfill":
             return None
-        claim = await asyncio.to_thread(self.matrix.message_claim, key)
+        if entry["recovery"] == "verify":
+            from native_tool_returns import load
+
+            # A tool may have returned before receipt publication failed. Avoid
+            # rewriting the claim on every poll when there is no evidence.
+            execution = entry.get("execution") or {}
+            operation = (execution.get("checkpoint") or {}).get("operation") or {}
+            try:
+                if operation.get("state") != "started" or not await asyncio.to_thread(
+                        load, {"event_key": key, "generation": execution["generation"]}, operation["id"]):
+                    log.warning("Matrix message %s awaits tool verification: no confirmed return", key)
+                    return None
+                # Only Core can validate the staged result against the current claim.
+                claim = await asyncio.to_thread(self.matrix.message_claim, key)
+            except (OSError, ValueError) as error:
+                log.warning("Matrix message %s awaits tool verification: %s", key, type(error).__name__)
+                return None
+        else:
+            claim = await asyncio.to_thread(self.matrix.message_claim, key)
         mode = claim["recovery"]
         if mode == "deliver":
             await self.deliver(claim)

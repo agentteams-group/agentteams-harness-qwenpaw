@@ -83,6 +83,58 @@ async def test_degraded_rebuild_does_not_make_another_blocking_history_read():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("receipt", ["staged", "missing", "unavailable"])
+async def test_pending_tool_resumes_only_after_reconciling_its_return(tmp_path, monkeypatch, caplog, receipt):
+    from native_tool_returns import stage
+    from task_operation import begin
+    from task_recovery import Recovery, RecoveryUnavailable
+    from worker_matrix_state import WorkerMatrix
+
+    runtime_config = tmp_path / "runtime.yaml"
+    runtime_config.write_text("{}")
+    monkeypatch.setenv("TEAMHARNESS_RUNTIME_CONFIG", str(runtime_config))
+    monkeypatch.delenv("AGENTTEAMS_STORAGE_PREFIX", raising=False)
+    identity = {"event_key": "pending", "generation": 1, "instance_id": "start", "process_id": "proc"}
+    op, cp = begin({}, "pending", [{"id": "call", "name": "execute_shell_command", "arguments": {}}])
+    execution = {**identity, "runtime": "qwenpaw", "state": "needs_verification", "checkpoint": cp}
+    source = {"runtime": "qwenpaw", "instance_id": "start", "etag": "etag", "recovery": "verify",
+              "execution": execution, "input": record("!room:test", "$input")}
+    writes = []
+
+    def request(method, path, body=None, *args):
+        if method == "POST":
+            writes.append(body["action"])
+            if body["action"] == "checkpoint":
+                execution.update(state="active", checkpoint=body["checkpoint"])
+                source["recovery"] = "resume"
+        return source
+
+    matrix = WorkerMatrix("qwenpaw", recovery=SimpleNamespace(process="proc", request=request))
+    matrix._message_artifact = Mock(return_value={"key": "receipt", "sha256": "hash", "size": 1})
+    sessions = SimpleNamespace(load=Mock(side_effect=lambda _: {
+        "generation": 1, "checkpoint_digest": Recovery.digest(execution["checkpoint"])}))
+    runtime = MessageExecution(SimpleNamespace(_workspace=SimpleNamespace(task_tracker=SimpleNamespace())),
+                               SimpleNamespace(matrix=matrix, sessions=sessions,
+                                               recovery=SimpleNamespace(discover=lambda: {})))
+    if receipt == "staged":
+        stage(identity, op, [{"id": "call", "content": "confirmed return"}])
+    elif receipt == "unavailable":
+        monkeypatch.setattr("native_tool_returns.load", Mock(side_effect=RecoveryUnavailable("storage")))
+
+    turn = await runtime.admit("pending")
+
+    if receipt == "staged":
+        assert turn and turn["identity"] == identity
+        assert execution["checkpoint"]["operation"]["state"] == "verified"
+        assert writes == ["claim", "checkpoint"]
+        matrix._message_artifact.assert_called_once()
+    else:
+        assert turn is None and writes == []
+        sessions.load.assert_not_called()
+        assert "pending" in caplog.text and "verification" in caplog.text
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("view_mode,claim_mode,deliver", [
     ("verify", None, False), ("deliver", "verify", False), ("deliver", "deliver", True)])
 async def test_saved_result_delivery_only_obeys_controller_and_never_restarts_inference(view_mode, claim_mode, deliver):
