@@ -1635,3 +1635,24 @@ def test_multipart_or_opaque_metadata_falls_back_to_exact_bytes(tmp_path, monkey
     monkeypatch.setattr(sync, "_mc", mc)
     assert push_local(sync) == []
     assert calls == ["stat", "cat"]
+
+
+def test_skill_versions_include_nested_files_and_same_length_edits(tmp_path, monkeypatch):
+    sync = _sync(tmp_path)
+    monkeypatch.setattr(sync, 'ensure_alias', lambda: None)
+    keys = {"demo/SKILL.md": "head", "demo/scripts/a.py": "v1", "other/SKILL.md": "other"}
+
+    def listing(*args, **kwargs):
+        assert args[0] == 'ls' and '--recursive' in args and '--json' in args
+        return subprocess.CompletedProcess(args, 0, stdout='\n'.join(
+            json.dumps(dict(key=k, type='file', status='success', etag=v, size=2, lastModified='t'))
+            for k, v in keys.items()))
+
+    monkeypatch.setattr(sync, '_mc', listing)
+    before = sync.skill_versions()
+    keys["demo/scripts/a.py"] = "v2"
+    after = sync.skill_versions()
+    assert before["demo"] != after["demo"]
+    assert before["other"] == after["other"]
+    del keys["demo/scripts/a.py"]
+    assert sync.skill_versions()["demo"] != after["demo"]

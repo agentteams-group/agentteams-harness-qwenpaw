@@ -1353,6 +1353,9 @@ class RuntimeUpdater:
         self._pending_mcp_activations: Dict[str, Tuple[Dict[str, Any], float]] = {}
         self._applied_package_skills_identity: Optional[str] = None
         self._applied_managed_skills_identity: Optional[str] = None
+        self.skill_versions: Optional[Callable[[], Dict[str, str]]] = None
+        self._skill_versions: Dict[str, str] = {}
+        self._next_skill_check = 0.0
         self._applied_inline_config_identity: Optional[str] = None
         self._managed_skill_warnings: List[str] = []
         self._package_skill_warnings: List[str] = []
@@ -1375,6 +1378,21 @@ class RuntimeUpdater:
         started_at = time.monotonic()
         config = runtime_config or self.load()
         previous = self.current_config
+        names = self._managed_skill_names(config)
+        versions = None
+        refreshed = []
+        if self.skill_versions and names and (
+            force or started_at >= self._next_skill_check or previous is None
+            or self._managed_skill_names(previous) != names
+        ):
+            self._next_skill_check = started_at + 30
+            try:
+                versions = self.skill_versions()
+                refreshed = [name for name in names if versions.get(name) != self._skill_versions.get(name)]
+            except Exception as exc:
+                # A transient listing failure must not block model or channel updates.
+                logger.warning("skill listing failed worker=%s error_type=%s",
+                               self.config.worker_name, type(exc).__name__)
         changed = (
             force
             or previous is None
@@ -1384,6 +1402,13 @@ class RuntimeUpdater:
         )
         if not changed:
             self._retry_mcp_activations()
+            if refreshed:
+                self._managed_skill_warnings = self._apply_managed_skills(refreshed)
+                for warning in self._managed_skill_warnings:
+                    logger.warning("Skill assignment warning: %s", warning)
+                if not self._managed_skill_warnings:
+                    self._skill_versions = {name: versions[name] for name in names if name in versions}
+                return ApplyResult(runtime_config=config, changed=True, agent_package_dir=None)
             logger.info(
                 "runtime config apply skipped component=update worker=%s generation=%s changed=%s "
                 "mcp_server_count=%s channel_names=%s credential_binding_count=%s duration_ms=%s",
@@ -1535,7 +1560,7 @@ class RuntimeUpdater:
         )
         if (package_should_apply and package_skills_should_apply) or self._package_skill_warnings:
             self._package_skill_warnings = self._apply_package_skills(applied_package)
-        if managed_skills_should_apply:
+        if managed_skills_should_apply or refreshed:
             if previous is not None and self.api_client is not None:
                 removed = set(self._managed_skill_names(previous)) - set(self._managed_skill_names(config))
                 package_skills = getattr(self.package_manager, "package_skill_names", None)
@@ -1543,9 +1568,15 @@ class RuntimeUpdater:
                     removed.difference_update(package_skills(applied_package))
                 for name in sorted(removed):
                     self.api_client.disable_skill(name)
-            self._managed_skill_warnings = self._apply_managed_skills(config)
+            self._managed_skill_warnings = self._apply_managed_skills(
+                names if managed_skills_should_apply else refreshed,
+            )
             if not self._managed_skill_warnings:
                 self._applied_managed_skills_identity = managed_skills_identity
+                if versions is not None:
+                    self._skill_versions = {name: versions[name] for name in names if name in versions}
+                elif not names:
+                    self._skill_versions.clear()
         for warning in self.skill_warnings:
             if warning not in previous_skill_warnings:
                 logger.warning("Skill assignment warning: %s", warning)
@@ -1994,8 +2025,7 @@ class RuntimeUpdater:
         skill_names = package_skills(package_dir) if callable(package_skills) else []
         return self._enable_skills(skill_names)
 
-    def _apply_managed_skills(self, config: MemberRuntimeConfig) -> List[str]:
-        skill_names = self._managed_skill_names(config)
+    def _apply_managed_skills(self, skill_names: List[str]) -> List[str]:
         warnings: List[str] = []
         available: List[str] = []
         for name in skill_names:

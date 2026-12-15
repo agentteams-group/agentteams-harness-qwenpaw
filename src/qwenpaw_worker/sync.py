@@ -591,6 +591,26 @@ class FileSync:
         self.ensure_alias()
         self._mirror_prefix(remote_prefix, local_dir)
 
+    def skill_versions(self) -> dict[str, str]:
+        """Fingerprint each assigned package with one metadata listing per Worker."""
+        self.ensure_alias()
+        prefix = self._object_path(f"{self.remote_prefix}/skills/")
+        listing = self._mc("ls", "--recursive", "--json", prefix, timeout=10)
+        files = {}
+        for line in listing.stdout.splitlines():
+            entry = json.loads(line)
+            if entry.get("status") != "success":
+                raise RuntimeError("skill listing failed")
+            if entry.get("type") != "file":
+                continue
+            name, _, rel = entry["key"].partition("/")
+            if rel:
+                files.setdefault(name, []).append((
+                    rel, entry.get("etag"), entry.get("lastModified"), entry.get("size"),
+                ))
+        return {name: hashlib.sha256(json.dumps(sorted(items)).encode()).hexdigest()
+                for name, items in files.items()}
+
     def pull_runtime_config(self, local_path: Path, remote_key: Optional[str] = None) -> bool:
         from worker_runtime_config import refresh_snapshot
         from qwenpaw_worker.update import MemberRuntimeConfig

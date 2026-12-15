@@ -3959,3 +3959,54 @@ def test_inactive_mcp_activation_recovers_without_reapplying_unchanged_runtime(t
     updater.apply_once(runtime_config=desired)
     assert api.mcp_events == [("create", "browser"), ("update", "browser")]
     assert api.mcp_policies['browser']['default_effect'] == 'ask'
+
+
+def test_same_name_skill_refresh_without_config_change(tmp_path, monkeypatch):
+    config = _config(tmp_path)
+    pulls = []
+    versions = {"demo": "v1", "other": "stable"}
+    now = [100]
+    monkeypatch.setattr("qwenpaw_worker.update.time.monotonic", lambda: now[0])
+
+    def pull(names):
+        for name in names:
+            pulls.append(name)
+            file = config.default_workspace_dir / "skills" / name / "SKILL.md"
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_text(versions[name])
+
+    updater = _runtime_updater(config=config, package_manager=_NoopPackageManager(), skill_sync=pull)
+    listings = []
+    adapters = []
+    updater.adapter_apply = lambda: adapters.append(now[0])
+    updater.skill_versions = lambda: listings.append(now[0]) or versions.copy()
+    desired = MemberRuntimeConfig(path=config.runtime_config_path, raw={
+        "metadata": {"generation": "1"}, "member": {"runtime": "qwenpaw"},
+        "desired": {"skills": ["demo", "other"]}})
+    updater.apply_once(desired)
+    versions["demo"] = "v2"
+    updater.apply_once(desired)
+    assert pulls == ["demo", "other"]
+    now[0] += 31
+    updater.apply_once(desired)
+    assert pulls == ["demo", "other", "demo"]
+    assert updater.api_client.enabled_skills == ["demo"]
+    assert (config.default_workspace_dir / "skills/demo/SKILL.md").read_text() == "v2"
+    now[0] += 31
+    updater.apply_once(desired)
+    assert len(pulls) == 3
+    assert listings == [100, 131, 162]
+    assert adapters == [100]
+
+    def unavailable():
+        raise RuntimeError("list unavailable")
+
+    updater.skill_versions = unavailable
+    now[0] += 31
+    updater.apply_once(desired)
+    assert len(pulls) == 3
+    updater.skill_versions = lambda: versions.copy()
+    versions["demo"] = "v3"
+    now[0] += 31
+    updater.apply_once(desired)
+    assert pulls[-1] == "demo" and len(pulls) == 4

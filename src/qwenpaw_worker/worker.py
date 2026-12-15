@@ -164,6 +164,7 @@ class Worker:
         self.heartbeat.persist()
         self.updater.runtime_config_pull = lambda: self.sync.pull_runtime_config(self.config.runtime_config_path)
         self.updater.skill_sync = self._sync_managed_skills
+        self.updater.skill_versions = self.sync.skill_versions
 
         try:
             stage_started = self._log_worker_stage_begin("load_runtime_config", path=self.config.runtime_config_path)
