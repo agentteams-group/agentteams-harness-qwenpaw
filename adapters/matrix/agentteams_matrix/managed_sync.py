@@ -85,10 +85,13 @@ class ManagedNioSync:
             raise RecoveryConflict("Matrix timeline still contains an undecrypted event")
         return None
 
-    async def prepare(self, room, event, intent, *, task_id=None, leader_intake=False):
+    async def prepare(self, room, event, intent, *, task_id=None, leader_intake=False, cached=None):
         source = {"sender": event.sender, "type": event.source["type"],
                   "origin_server_ts": event.server_timestamp, "content": event.source["content"]}
-        return await asyncio.to_thread(self.matrix.prepare_input, room, event.event_id, source, intent, task_id=task_id, **({"leader_intake": True} if leader_intake else {}))
+        options = {"leader_intake": True} if leader_intake else {}
+        if cached:
+            options["cached"] = cached
+        return await asyncio.to_thread(self.matrix.prepare_input, room, event.event_id, source, intent, task_id=task_id, **options)
 
     async def acl_denial(self, room, sender, body):
         channel = self.channel
@@ -115,9 +118,13 @@ class ManagedNioSync:
                         denials.append(blocked)
                     return None
             options = {"leader_intake": True} if leader_intake else {}
-            return await self.prepare(room, event, intent, task_id=task_id, **options)
+            return await self.prepare(room, event, intent, task_id=task_id, cached=cached, **options)
 
         result = []
+        cached = {}
+        if getattr(self.matrix, "batch_enabled", False) is True:
+            keys = [matrix_event_key(room, e.event_id) for e in events if getattr(e, "event_id", None) and self.handler(e)]
+            cached = await asyncio.to_thread(self.matrix.read_batch, keys)
         for event in events:
             raw = getattr(event, "source", {}) or {}
             if raw.get("type") == GROUP_CONTROL_EVENT:
@@ -132,11 +139,11 @@ class ManagedNioSync:
             if not handler:
                 continue
             key = matrix_event_key(room, event.event_id)
-            previous = await asyncio.to_thread(self.matrix.input, key)
+            previous = cached[key] if key in cached else await asyncio.to_thread(self.matrix.input, key)
             if previous:
                 # Verify the decoded source against immutable stored bytes, even
                 # if new membership or assignment would classify it differently.
-                item = await self.prepare(room, event, previous["intent"])
+                item = await self.prepare(room, event, previous["intent"], cached=cached)
             else:
                 item = await handler(self.client.rooms[room], event, prepare=prepare)
                 if item:
@@ -148,7 +155,8 @@ class ManagedNioSync:
         return result
 
     async def fetch_page(self, room, token, limit=50):
-        response = await self.client.room_messages(room, start=token, limit=limit)
+        response = await self.client.room_messages(
+            room, start=token, limit=limit, message_filter={"not_types": ["com.agentteams.session_receipt"]})
         if not isinstance(response, RoomMessagesResponse):
             raise RecoveryConflict("Matrix history request failed: " + type(response).__name__)
         if response.room_id != room or response.start != token:
@@ -165,10 +173,15 @@ class ManagedNioSync:
                 or getattr(response.event, "event_id", None) != event_id):
             raise RecoveryConflict("Could not establish the source event's room history")
         history = []
+        cached = {}
+        if getattr(self.matrix, "batch_enabled", False) is True:
+            keys = [matrix_event_key(room, e.event_id) for e in response.events_before if isinstance(e, RoomMessageText)]
+            cached = await asyncio.to_thread(self.matrix.read_batch, keys)
         for event in reversed(response.events_before):
             if not isinstance(event, RoomMessageText):
                 continue
-            saved = await asyncio.to_thread(self.matrix.input, matrix_event_key(room, event.event_id))
+            key = matrix_event_key(room, event.event_id)
+            saved = cached[key] if key in cached else await asyncio.to_thread(self.matrix.input, key)
             if saved and saved["intent"] in {"message", "context"}:
                 if (saved["input"]["content"] != event.source["content"]
                         or saved["input"]["sender"] != event.sender):
@@ -180,7 +193,8 @@ class ManagedNioSync:
                 parent = event.source["content"].get("m.relates_to", {}).get("m.in_reply_to", {}).get("event_id")
                 if not parent:
                     continue
-                prior = await asyncio.to_thread(self.matrix.input, matrix_event_key(room, parent))
+                parent_key = matrix_event_key(room, parent)
+                prior = cached[parent_key] if parent_key in cached else await asyncio.to_thread(self.matrix.input, parent_key)
                 if not prior:
                     continue
                 cp = (prior.get("execution") or {}).get("checkpoint") or {}
@@ -249,13 +263,15 @@ class ManagedNioSync:
         deferred_rooms = set()
         if self.assignments:
             self.assignments.notified.intersection_update(snapshot["state"]["pending"])
-        for key in snapshot["state"]["pending"]:
+        keys = snapshot["state"]["pending"]
+        cached = await asyncio.to_thread(self.matrix.read_batch, keys) if self.messages and snapshot.get("input_batch") is True else {}
+        for key in keys:
             waiting = self.waiting.get(key)
             room = waiting[0] if waiting else None
             record = None
             try:
                 if self.messages:
-                    record = await asyncio.to_thread(self.matrix.input, key)
+                    record = cached[key] if key in cached else await asyncio.to_thread(self.matrix.input, key)
                     if not record:
                         raise RecoveryConflict("Shared pending input is unavailable")
                     room = record["room_id"]

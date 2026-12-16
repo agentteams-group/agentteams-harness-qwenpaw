@@ -263,7 +263,8 @@ async def test_history_fetch_asks_nio_for_remaining_raw_budget():
     sync.client.room_messages = AsyncMock(return_value=RoomMessagesResponse(room, [], "older", "next"))
 
     assert await sync.fetch_page(room, "older", 7) == ([], "next")
-    sync.client.room_messages.assert_awaited_once_with(room, start="older", limit=7)
+    sync.client.room_messages.assert_awaited_once_with(
+        room, start="older", limit=7, message_filter={"not_types": ["com.agentteams.session_receipt"]})
 
 
 @pytest.mark.asyncio
@@ -282,4 +283,4 @@ async def test_leader_intake_keeps_the_work_flag_through_native_acl():
 
     sync.handler = Mock(return_value=handle)
     assert await sync.inputs(room, [event]) == [{"intent": "message", "work": {"kind": "message", "leader_intake": True}}]
-    sync.prepare.assert_awaited_once_with(room, event, "message", task_id=None, leader_intake=True)
+    sync.prepare.assert_awaited_once_with(room, event, "message", task_id=None, cached={}, leader_intake=True)
