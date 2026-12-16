@@ -290,6 +290,8 @@ class ManagedNioSync:
                 # receipt errors) must not abort dispatch for other rooms.
                 # An already saved delivery is independent of later inference.
                 # Otherwise preserve ordering until this room has degraded.
+                if record and record.get("intent") == "message":
+                    await asyncio.to_thread(self.matrix.message_recovery_failed, key)
                 checkpoint = ((record or {}).get("execution") or {}).get("checkpoint") or {}
                 if (room is not None and checkpoint.get("delivery") != "pending"
                         and not history_incomplete(snapshot, room)):

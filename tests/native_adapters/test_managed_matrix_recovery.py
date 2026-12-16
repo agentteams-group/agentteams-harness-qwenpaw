@@ -54,11 +54,13 @@ async def test_saved_reply_error_does_not_block_later_same_room_and_unavailable_
     rows = {"reply": record(healthy, "$reply", saved), "new": record(healthy, "$new")}
     sync = runner(rows)
     sync.client.rooms = {healthy: object()}
+    sync.matrix.message_recovery_failed = Mock()
     sync.dispatch_message = AsyncMock(side_effect=[RecoveryConflict("unavailable saved delivery"), None])
     state = {"state": {"pending": ["missing", "reply", "new"], "rooms": {}}}
 
     await sync.dispatch(state)
 
+    sync.matrix.message_recovery_failed.assert_called_once_with("reply")
     assert [call.args[0] for call in sync.dispatch_message.await_args_list] == ["reply", "new"]
 
 
