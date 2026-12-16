@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from urllib.error import HTTPError
 from uuid import uuid4
 
 from task_recovery import Recovery, RecoveryConflict, RecoveryUnavailable
@@ -78,8 +79,8 @@ class TaskExecution:
 
     async def commit_inputs(self, session_id, user_id, room, event_ids, required_keys):
         """Publish facts from the SDK's saved bytes, before reasoning/read ACK."""
-        keys = {matrix_event_key(room, event_id) for event_id in event_ids}
-        if not set(required_keys) <= keys:
+        keys = list(dict.fromkeys(matrix_event_key(room, event_id) for event_id in event_ids))
+        if not set(required_keys).issubset(keys):
             raise RecoveryConflict("Native input facts belong to another Matrix source")
         native = await self.channel._workspace.session.get_session_state_dict(
             session_id=session_id, user_id=user_id, channel=self.channel.channel, allow_not_exist=False)
@@ -87,16 +88,26 @@ class TaskExecution:
         if any({"room_id": room, "event_id": event_id} not in pending for event_id in event_ids):
             raise RecoveryConflict("Actual native state does not retain these accepted Matrix inputs")
         digest = Recovery.digest(native)
-        for event_id in dict.fromkeys(event_ids):
-            key = matrix_event_key(room, event_id)
-            input_ = await asyncio.to_thread(self.matrix.input, key)
-            if input_ is None:
-                if key in required_keys:
-                    raise RecoveryConflict("Required Matrix input is not durable")
-                continue  # Legacy context has no new-standard persistence claim.
-            snapshot = await asyncio.to_thread(self.matrix.native_input, key)
-            if not self.matrix.native_current(snapshot, session_id, digest):
-                await asyncio.to_thread(self.matrix.native_committed, key, snapshot, session_id, digest)
+
+        def read(key):
+            try:
+                view = self.matrix.native_input(key)
+                if not view:
+                    raise RecoveryConflict("Missing Matrix native input view")
+                return view
+            except RecoveryConflict as error:
+                if key not in required_keys and isinstance(error.__cause__, HTTPError) and error.__cause__.code == 404:
+                    return None  # Legacy history without a retained Matrix input.
+                raise
+
+        # The native view already contains the input. Bound reads and keep
+        # conditional writes ordered because retirement updates a shared cursor.
+        for offset in range(0, len(keys), 10):
+            batch = keys[offset:offset + 10]
+            views = await asyncio.gather(*(asyncio.to_thread(read, key) for key in batch))
+            for key, view in zip(batch, views):
+                if view is not None and not self.matrix.native_current(view, session_id, digest):
+                    await asyncio.to_thread(self.matrix.native_committed, key, view, session_id, digest)
 
     @staticmethod
     def key(team, task_id):

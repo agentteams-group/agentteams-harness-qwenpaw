@@ -33,6 +33,8 @@ class ManagedNioSync:
         self.tasks_scanned = False
         # Typed events await their batch/page commit and any prior room gap.
         self.waiting = {}
+        # Immutable history rows are read when rebuilding context, not on every dispatch.
+        self.context_keys = set()
         self.assignments = getattr(execution, "assignments", None)
         self.pending_invites = {}
         self.invites_discovered = False
@@ -271,7 +273,9 @@ class ManagedNioSync:
         if self.assignments:
             self.assignments.notified.intersection_update(snapshot["state"]["pending"])
         keys = snapshot["state"]["pending"]
-        cached = await asyncio.to_thread(self.matrix.read_batch, keys) if self.messages and snapshot.get("input_batch") is True else {}
+        self.context_keys.intersection_update(keys)
+        keys = [key for key in keys if key not in self.context_keys or key in self.waiting]
+        cached = await asyncio.to_thread(self.matrix.read_batch, keys) if keys and self.messages and snapshot.get("input_batch") is True else {}
         for key in keys:
             waiting = self.waiting.get(key)
             room = waiting[0] if waiting else None
@@ -281,6 +285,9 @@ class ManagedNioSync:
                     record = cached[key] if key in cached else await asyncio.to_thread(self.matrix.input, key)
                     if not record:
                         raise RecoveryConflict("Shared pending input is unavailable")
+                    if record["intent"] == "context" and not waiting:
+                        self.context_keys.add(key)
+                        continue
                     room = record["room_id"]
                 if room in deferred_rooms:
                     continue
