@@ -72,6 +72,11 @@ class MatrixProgress:
                          'started_at': int(time.time() * 1000)}
                 if data['name'] == 'spawn_subagent' and isinstance(arguments, dict):
                     batch = arguments.get('batch')
+                    if isinstance(batch, str):
+                        try:
+                            batch = json.loads(batch)
+                        except ValueError:
+                            batch = None
                     tasks = batch if isinstance(batch, list) and batch else [arguments]
                     labels = [progress_text(row['task']).strip().split('\n', 1)[0][:80] for row in tasks[:4]
                               if isinstance(row, dict) and isinstance(row.get('task'), str) and row['task'].strip()]

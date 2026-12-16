@@ -5,10 +5,13 @@ import sys
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+import pytest
+
 from adapter_fixture import core_source
 sys.path.insert(0, str(core_source() / 'shared/lib'))
 
-def test_subagent_batch_projects_its_tasks_on_the_same_progress_step():
+@pytest.mark.parametrize('wrapped', [False, True])
+def test_subagent_batch_projects_its_tasks_on_the_same_progress_step(wrapped):
     from agentteams_matrix.progress import MatrixProgress
 
     async def check():
@@ -16,7 +19,8 @@ def test_subagent_batch_projects_its_tasks_on_the_same_progress_step():
         display = MatrixProgress(send, 'run')
         def envelope(**data):
             return SimpleNamespace(content=[SimpleNamespace(data=dict(call_id='child', name='spawn_subagent', **data))])
-        await display.tool(envelope(arguments={'batch': [{'task': '扫描目录'}, {'task': '检查测试\n附加说明'}]}), finished=False)
+        batch = [{'task': '扫描目录'}, {'task': '检查测试\n附加说明'}]
+        await display.tool(envelope(arguments={'batch': json.dumps(batch) if wrapped else batch}), finished=False)
         await display.tool(envelope(state='success', output='accepted'), finished=True)
         start, edit = [call.args[0] for call in send.await_args_list]
         first = start['org.agentteams.run']['blocks'][0]
