@@ -376,3 +376,26 @@ async def test_commit_reads_native_snapshots_once_and_only_skips_missing_legacy_
         with pytest.raises(RecoveryConflict):
             await commit
         execution.matrix.native_committed.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_long_room_commits_ordered_native_inputs_in_bounded_batches():
+    from agentteams_matrix.task_execution import TaskExecution
+    from worker_matrix_state import matrix_event_key
+
+    ids = [f"${n}" for n in range(45)]
+    keys = [matrix_event_key("!r", eid) for eid in ids]
+    pending = [{"room_id": "!r", "event_id": eid} for eid in ids]
+    native = {"agent": {"state": {"middle_context": {"agentteams_session_receipts": pending}}}}
+    execution = TaskExecution.__new__(TaskExecution)
+    execution.channel = Mock()
+    execution.channel._workspace.session.get_session_state_dict = AsyncMock(return_value=native)
+    execution.matrix = Mock()
+    execution.matrix.native_current.return_value = False
+    execution.matrix.native_input.side_effect = lambda key: {"etag": key}
+    sizes = []
+    execution.matrix.native_committed.side_effect = lambda *_: sizes.append(execution.matrix.native_input.call_count)
+    await execution.commit_inputs("s", "u", "!r", ids, [keys[-1]])
+    assert sizes == [10] * 10 + [20] * 10 + [30] * 10 + [40] * 10 + [45] * 5
+    execution.matrix.input.assert_not_called()
+    assert [c.args[0] for c in execution.matrix.native_committed.call_args_list] == keys
