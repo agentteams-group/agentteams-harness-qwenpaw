@@ -11,6 +11,7 @@ from agentteams_matrix.managed_sync import ManagedNioSync
 async def test_task_room_supplement_does_not_wait_for_chat_history(binding, delivered):
     sync = ManagedNioSync.__new__(ManagedNioSync)
     sync.waiting, sync.assignments, sync.messages = {}, None, True
+    sync.context_keys = set()
     sync.client = SimpleNamespace(rooms={"!task:test": object()}, user_id="@dev:test")
     sync.matrix = SimpleNamespace(input=Mock(return_value={
         "intent": "message", "room_id": "!task:test", "event_id": "$supplement",

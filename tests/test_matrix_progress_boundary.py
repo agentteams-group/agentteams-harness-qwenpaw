@@ -196,6 +196,7 @@ def test_sync_resumes_a_retained_stop_only_for_the_matching_run(monkeypatch):
         room, sender, worker = "!dm:test", "@human:test", "@worker:test"
         runtime = managed_sync.ManagedNioSync.__new__(managed_sync.ManagedNioSync)
         runtime.waiting, runtime.assignments = {}, None
+        runtime.context_keys = set()
         runtime.messages, runtime.matrix = Mock(), Mock()
         runtime.client = SimpleNamespace(rooms={room: object()}, user_id=worker)
         runtime.channel = SimpleNamespace(_direct_runs={room: ("$original", sender, Mock(done=lambda: False))})
