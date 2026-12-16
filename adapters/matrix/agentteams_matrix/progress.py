@@ -5,7 +5,7 @@ import logging
 import time
 
 
-from run_progress import progress_value as bounded
+from run_progress import progress_text, progress_value as bounded
 logger = logging.getLogger(__name__)
 
 
@@ -70,6 +70,12 @@ class MatrixProgress:
                 block = {'type': 'tool_call', 'tool_call_id': identity, 'tool_name': data['name'],
                          'arguments': bounded(arguments), 'status': 'running',
                          'started_at': int(time.time() * 1000)}
+                if data['name'] == 'spawn_subagent' and isinstance(arguments, dict):
+                    batch = arguments.get('batch')
+                    tasks = batch if isinstance(batch, list) and batch else [arguments]
+                    labels = [progress_text(row['task']).strip().split('\n', 1)[0][:80] for row in tasks[:4]
+                              if isinstance(row, dict) and isinstance(row.get('task'), str) and row['task'].strip()]
+                    block.update(subagent_action='spawn_agent', subagent_target='、'.join(labels))
                 segment = self.segment
                 self.calls[identity] = {'block': block, 'event_id': await self.publish(block, segment=segment),
                                         'segment': segment}

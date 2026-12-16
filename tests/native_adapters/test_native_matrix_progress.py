@@ -8,6 +8,23 @@ from unittest.mock import AsyncMock, patch
 from adapter_fixture import core_source
 sys.path.insert(0, str(core_source() / 'shared/lib'))
 
+def test_subagent_batch_projects_its_tasks_on_the_same_progress_step():
+    from agentteams_matrix.progress import MatrixProgress
+
+    async def check():
+        send = AsyncMock(return_value=SimpleNamespace(event_id='$tool'))
+        display = MatrixProgress(send, 'run')
+        def envelope(**data):
+            return SimpleNamespace(content=[SimpleNamespace(data=dict(call_id='child', name='spawn_subagent', **data))])
+        await display.tool(envelope(arguments={'batch': [{'task': '扫描目录'}, {'task': '检查测试\n附加说明'}]}), finished=False)
+        await display.tool(envelope(state='success', output='accepted'), finished=True)
+        start, edit = [call.args[0] for call in send.await_args_list]
+        first = start['org.agentteams.run']['blocks'][0]
+        final = edit['m.new_content']['org.agentteams.run']['blocks'][0]
+        assert first['subagent_action'] == 'spawn_agent'
+        assert first['subagent_target'] == final['subagent_target'] == '扫描目录、检查测试'
+    asyncio.run(check())
+
 
 def test_supplement_feedback_uses_original_run_and_keeps_old_tool_edit():
     from agentteams_matrix.progress import MatrixProgress
