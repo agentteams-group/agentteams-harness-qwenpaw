@@ -77,6 +77,6 @@ class MatrixProgress:
     async def finish(self, kind='quiet'):
         if self.closed:
             return
-        await self.publish({'type': 'error', 'kind': kind,
-                            'title': {'quiet': '已处理', 'failed': '执行失败', 'cancelled': '已停止'}[kind]}, segment=self.segment)
+        await self.publish({'type': 'end', 'kind': kind,
+                            'title': {'completed': '已完成', 'quiet': '已处理', 'failed': '执行失败', 'cancelled': '已停止'}[kind]}, segment=self.segment)
         self.closed = True

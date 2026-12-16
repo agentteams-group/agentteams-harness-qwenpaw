@@ -5385,6 +5385,9 @@ class AgentTeamsMatrixChannel(BaseChannel):
             await self._send_typing(room_id, True)
             self._enqueue(payload)
 
+    def _progress_ending(self, text: Optional[str]) -> str:
+        return "quiet" if _ends_with_no_reply_control(text) or not self._visible_final_text(text) else "completed"
+
     @_with_trace_reply
     async def _on_process_completed(
         self,
@@ -5397,11 +5400,6 @@ class AgentTeamsMatrixChannel(BaseChannel):
             await self._send_typing(to_handle, False)
             return
         display = send_meta.pop("_matrix_native_progress", None)
-        if display is not None and not (send_meta.get('message_execution') or send_meta.get('task_execution')):
-            try:
-                await display.finish()
-            except Exception:
-                logger.exception("Matrix native progress closure failed")
         if send_meta.get("message_execution") or send_meta.get("task_execution"):
             text = send_meta.pop(_MATRIX_STREAMING_FINAL_TEXT_KEY, "")
             pending = send_meta.pop(_MATRIX_PENDING_FINAL_MESSAGE_KEY, None)
@@ -5412,10 +5410,19 @@ class AgentTeamsMatrixChannel(BaseChannel):
             else:
                 await self._task_execution.finish(send_meta["task_execution"], request.session_id, text)
             if display is not None:
-                await display.finish()
+                await display.finish(self._progress_ending(text))
             await self._send_typing(to_handle, False)
             return
         gate_action, gate_new_count = self._evaluate_send_gate(send_meta, to_handle)
+        if display is not None:
+            try:
+                text = send_meta.get(_MATRIX_STREAMING_FINAL_TEXT_KEY)
+                pending = send_meta.get(_MATRIX_PENDING_FINAL_MESSAGE_KEY)
+                if not text and pending is not None:
+                    text = self._text_from_message_event(pending)
+                await display.finish("quiet" if gate_action == "retrigger" else self._progress_ending(text))
+            except Exception:
+                logger.exception("Matrix native progress closure failed")
         if gate_action == "retrigger":
             await self._retrigger_for_new_context(send_meta, to_handle, gate_new_count)
             return

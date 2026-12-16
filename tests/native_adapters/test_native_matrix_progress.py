@@ -107,9 +107,13 @@ def test_managed_turns_link_saved_results_without_chat_receipts():
             assert meta['org.agentteams.run_id'] == expected
             send = AsyncMock()
             meta['_matrix_native_progress'] = MatrixProgress(send, expected)
+            if 'message_execution' in meta:
+                meta['matrix_streaming_final_text'] = '验收通过'
             await channel._on_process_completed(SimpleNamespace(session_id='native'), '!room:test', meta)
             send.assert_awaited_once()
-            assert send.call_args.args[0]['org.agentteams.run']['blocks'][-1]['kind'] == 'quiet'
+            block, = send.call_args.args[0]['org.agentteams.run']['blocks']
+            assert block['type'] == 'end'
+            assert block['kind'] == ('completed' if 'message_execution' in meta else 'quiet')
             if 'task_execution' in meta:
                 await channel.send_task_reply('!room:test', '开发完成', 'saved', task)
             else:
