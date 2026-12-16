@@ -13,6 +13,7 @@ router = APIRouter(include_in_schema=False)
 class RoomControl:
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     active: tuple[str, str] | None = None
+    last_message: tuple[str, str] | None = None
     job: asyncio.Task | None = None
     compacting: bool = False
     failed: bool = False
@@ -103,17 +104,19 @@ async def _request(manager, channel, room, action):
         return {"status": "unavailable"}
     control = room_control(channel._workspace.task_tracker, room)
     # Managed message/task sessions are fenced recovery caches, not reusable
-    # room threads. Only the active room-owned session can be inspected.
+    # room threads. The last completed room message remains readable only.
     if channel._managed_sync:
-        binding = control.active
+        binding = control.active or control.last_message
         if not binding or binding[1] != room:
             return {"status": "unavailable"}
         if action != "get":
             return {"status": "unsupported", "read_only": True}
         usage = await _usage(channel, room, binding[0])
-        if control.active is not binding:
+        if (control.active or control.last_message) is not binding:
             return {"status": "unavailable"}
-        return {**usage, "status": "busy", "read_only": True}
+        if not control.active and not usage:
+            return {"status": "unavailable"}
+        return {**usage, "status": "busy" if control.active else "ready", "read_only": True}
     if not await _room_session(channel, room):
         return {"status": "unsupported", "read_only": True}
     usage = await _usage(channel, room, "matrix:" + room)

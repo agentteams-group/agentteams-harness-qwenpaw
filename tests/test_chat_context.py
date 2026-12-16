@@ -57,6 +57,38 @@ def test_auth_session_scope_and_read_only(monkeypatch):
     asyncio.run(run())
 
 
+def test_managed_room_keeps_last_message_usage_read_only(monkeypatch):
+    async def run():
+        channel, _ = channel_app()
+        channel._managed_sync = object()
+        control = context.room_control(channel._workspace.task_tracker, ROOM)
+        from agentteams_matrix.channel import AgentTeamsMatrixChannel, BaseChannel
+
+        ws = channel._workspace
+        ws._manager = SimpleNamespace(get_loaded_agent=lambda _: ws)
+        ws.chat_manager = SimpleNamespace(get_or_create_chat=AsyncMock(return_value=SimpleNamespace(id="chat")))
+        ws.task_tracker.snapshot_active_tasks = AsyncMock(return_value={})
+        channel._extract_chat_name = lambda _: "room"
+        monkeypatch.setattr(BaseChannel, "_consume_with_tracker", AsyncMock())
+        for session in ("matrix:message:one", "matrix:task:two"):
+            request = SimpleNamespace(session_id=session, user_id=ROOM, channel_meta={"room_id": ROOM})
+            await AgentTeamsMatrixChannel._consume_with_tracker(channel, request, {})
+        assert control.active is None
+        usage = AsyncMock(return_value={"used_tokens": 34, "window_tokens": 100})
+        monkeypatch.setattr(context, "_usage", usage)
+        result = await context._request(None, channel, ROOM, "get")
+        assert result == {"status": "ready", "read_only": True, "used_tokens": 34, "window_tokens": 100}
+        usage.assert_awaited_once_with(channel, ROOM, "matrix:message:one")
+        assert (await context._request(None, channel, ROOM, "compact"))["status"] == "unsupported"
+        control.active = ("matrix:message:two", ROOM)
+        assert (await context._request(None, channel, ROOM, "get"))["status"] == "busy"
+        usage.assert_awaited_with(channel, ROOM, "matrix:message:two")
+        control.active = None
+        control.last_message = ("matrix:message:other", "!other:s")
+        assert (await context._request(None, channel, ROOM, "get"))["status"] == "unavailable"
+    asyncio.run(run())
+
+
 def test_queue_cancellation_serialization_and_failure(monkeypatch):
     async def run():
         channel, app = channel_app()

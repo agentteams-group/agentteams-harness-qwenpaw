@@ -1040,6 +1040,8 @@ class AgentTeamsMatrixChannel(BaseChannel):
                         control.failed = False
                     try:
                         await BaseChannel._consume_with_tracker(channel, request, payload)
+                        if control and channel._managed_sync and session[1] == room and session[0].startswith("matrix:message:"):
+                            control.last_message = session
                     finally:
                         if control:
                             control.active = None
