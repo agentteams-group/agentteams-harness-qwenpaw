@@ -14,7 +14,7 @@ from task_coordination import requires_room_history
 from runtime_control import GROUP_CONTROL_EVENT
 from task_recovery import MetadataConflict, RecoveryConflict
 from worker_matrix_history import backfill_round, history_blocking, history_incomplete
-from worker_matrix_state import matrix_event_key
+from worker_matrix_state import display_only_progress, matrix_event_key
 
 log = logging.getLogger(__name__)
 
@@ -121,6 +121,8 @@ class ManagedNioSync:
             return await self.prepare(room, event, intent, task_id=task_id, cached=cached, **options)
 
         result = []
+        events = [event for event in events if getattr(event, "event_id", None) == until
+                  or not display_only_progress(getattr(event, "source", {}) or {})]
         cached = {}
         if getattr(self.matrix, "batch_enabled", False) is True:
             keys = [matrix_event_key(room, e.event_id) for e in events if getattr(e, "event_id", None) and self.handler(e)]
@@ -173,27 +175,32 @@ class ManagedNioSync:
                 or getattr(response.event, "event_id", None) != event_id):
             raise RecoveryConflict("Could not establish the source event's room history")
         history = []
-        cached = {}
-        if getattr(self.matrix, "batch_enabled", False) is True:
-            keys = [matrix_event_key(room, e.event_id) for e in response.events_before if isinstance(e, RoomMessageText)]
-            cached = await asyncio.to_thread(self.matrix.read_batch, keys)
-        for event in reversed(response.events_before):
-            if not isinstance(event, RoomMessageText):
+        candidates = []
+        keys = []
+        for event in response.events_before:
+            if not isinstance(event, RoomMessageText) or display_only_progress(event.source):
                 continue
             key = matrix_event_key(room, event.event_id)
+            keys.append(key)
+            parent_key = None
+            if event.sender == self.client.user_id:
+                parent = event.source["content"].get("m.relates_to", {}).get("m.in_reply_to", {}).get("event_id")
+                if parent:
+                    parent_key = matrix_event_key(room, parent)
+                    keys.append(parent_key)
+            candidates.append((event, key, parent_key))
+        cached = {}
+        if getattr(self.matrix, "batch_enabled", False) is True:
+            cached = await asyncio.to_thread(self.matrix.read_batch, keys)
+        for event, key, parent_key in reversed(candidates):
             saved = cached[key] if key in cached else await asyncio.to_thread(self.matrix.input, key)
             if saved and saved["intent"] in {"message", "context"}:
                 if (saved["input"]["content"] != event.source["content"]
                         or saved["input"]["sender"] != event.sender):
                     continue
                 sender = event.sender
-            elif event.sender == self.client.user_id:
-                # Accept a previous assistant reply only when both the Matrix
-                # event and its text match the durable delivery receipt.
-                parent = event.source["content"].get("m.relates_to", {}).get("m.in_reply_to", {}).get("event_id")
-                if not parent:
-                    continue
-                parent_key = matrix_event_key(room, parent)
+            elif parent_key:
+                # Only include a reply matching the durable delivery receipt.
                 prior = cached[parent_key] if parent_key in cached else await asyncio.to_thread(self.matrix.input, parent_key)
                 if not prior:
                     continue

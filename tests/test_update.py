@@ -898,9 +898,12 @@ def test_runtime_updater_matrix_channel_visibility_follows_filters(
             ),
         )
 
+    # SDK stores streaming_enabled=False by default, including on upgrade.
+    updater.api_client.channels["agentteams_matrix"] = {"streaming_enabled": False}
     # No channels.matrix section: historical default, everything shown.
     apply({})
     actual = updater.api_client.channels["agentteams_matrix"]
+    assert actual["streaming_enabled"] is True
     assert actual["show_thinking"] is True
     assert actual["show_tool_calls"] is True
     assert actual["show_tool_results"] is True

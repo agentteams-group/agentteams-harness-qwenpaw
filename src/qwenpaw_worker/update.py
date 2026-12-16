@@ -2178,6 +2178,7 @@ class RuntimeUpdater:
             "show_tool_calls": show_tool_calls,
             "show_tool_results": show_tool_results,
             "show_thinking": show_thinking,
+            "streaming_enabled": True,
             "groups": groups,
         }
 

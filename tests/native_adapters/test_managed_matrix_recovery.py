@@ -284,3 +284,39 @@ async def test_leader_intake_keeps_the_work_flag_through_native_acl():
     sync.handler = Mock(return_value=handle)
     assert await sync.inputs(room, [event]) == [{"intent": "message", "work": {"kind": "message", "leader_intake": True}}]
     sync.prepare.assert_awaited_once_with(room, event, "message", task_id=None, cached={}, leader_intake=True)
+
+
+@pytest.mark.asyncio
+async def test_display_only_progress_never_prefetches_input():
+    sync = runner({})
+    sync.matrix.batch_enabled = True
+    sync.matrix.read_batch = Mock(return_value={})
+    sync.handler = Mock(return_value=AsyncMock())
+    event = SimpleNamespace(event_id="$progress", source={
+        "type": "m.room.message", "content": {"org.agentteams.progress_only": True}})
+    assert await sync.inputs("!r:test", [event]) == []
+    sync.matrix.read_batch.assert_called_once_with([])
+    sync.matrix.input.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_room_context_batches_parent_outside_page_and_skips_progress():
+    from nio import RoomContextResponse, RoomMessageText
+    from worker_matrix_state import matrix_event_key
+
+    sync = runner({})
+    sync.channel.history_limit = 10
+    sync.channel.access_control_enabled = False
+    room = "!room:test"
+    reply = Mock(spec=RoomMessageText, event_id="$reply", sender=sync.client.user_id,
+                 source={"type": "m.room.message", "content": {"m.relates_to": {"m.in_reply_to": {"event_id": "$parent"}}}})
+    progress = Mock(spec=RoomMessageText, event_id="$progress", sender="@human:test",
+                    source={"type": "m.room.message", "content": {"org.agentteams.progress_only": True}})
+    sync.client.room_context = AsyncMock(return_value=Mock(spec=RoomContextResponse, room_id=room,
+        event=SimpleNamespace(event_id="$new"), events_before=[reply, progress]))
+    sync.matrix.batch_enabled = True
+    sync.matrix.read_batch = Mock(side_effect=lambda keys: dict.fromkeys(keys))
+
+    assert await sync.room_context(record(room, "$new")) == ""
+    sync.matrix.read_batch.assert_called_once_with([matrix_event_key(room, eid) for eid in ("$reply", "$parent")])
+    sync.matrix.input.assert_not_called()
