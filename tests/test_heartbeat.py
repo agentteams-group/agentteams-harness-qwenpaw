@@ -361,11 +361,15 @@ def test_agent_status_report_fields_projection() -> None:
     }
 
 
-def test_agent_status_running_maps_last_active_to_now() -> None:
+def test_running_uses_latest_turn_activity_without_refreshing_on_heartbeat() -> None:
     from qwenpaw_worker.heartbeat import derive_last_active_at
 
-    value = derive_last_active_at({"status": "running"})
-    assert value is not None and value.endswith("Z")
+    assert derive_last_active_at({"status": "running"}) is None
+    status = {"status": "running", "running_task_count": 1,
+              "last_run_at": "2026-05-13T00:01:00Z", "last_finish_at": "2026-05-13T00:02:00Z"}
+    assert derive_last_active_at(status) == "2026-05-13T00:02:00Z"
+    status["last_run_at"] = "2026-05-13T00:03:00Z"
+    assert derive_last_active_at(status) == "2026-05-13T00:03:00Z"
 
 
 @pytest.mark.anyio
@@ -430,4 +434,4 @@ async def test_agent_status_change_triggers_immediate_report(
     assert post_bodies[0]["agentStatus"] == "idle"
     assert post_bodies[2]["agentStatus"] == "running"
     assert post_bodies[2]["runningTaskCount"] == 1
-    assert post_bodies[2]["lastActiveAt"].endswith("Z")
+    assert post_bodies[2]["lastActiveAt"] == "2026-09-14T10:00:00Z"

@@ -110,9 +110,7 @@ def derive_last_active_at(payload: Dict[str, Any] | None) -> str | None:
     """Map an agent-status payload to the controller lastActiveAt field."""
     if payload is None:
         return None
-    if payload.get("status") == "running":
-        return _rfc3339_utc(datetime.now(timezone.utc))
-
+    # Running state protects active turns independently of the activity timestamp.
     candidates = [
         _parse_rfc3339(payload.get("last_finish_at")),
         _parse_rfc3339(payload.get("last_run_at")),

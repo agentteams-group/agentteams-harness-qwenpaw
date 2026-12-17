@@ -96,8 +96,9 @@ This policy does not disable the ToolGuard or grant all shell commands.
   becomes reachable.
 - Report periodic heartbeat to `POST /api/v1/workers/{name}/heartbeat`.
 - Use QwenPaw's `GET /api/agents/default/agent-status` runtime status API for
-  `lastActiveAt`: running agents report the current heartbeat time, idle agents
-  report the latest `last_finish_at` / `last_run_at` value.
+  `lastActiveAt`. Report the latest `last_finish_at` or `last_run_at` across
+  sessions. Omit it if both are unknown. Heartbeats do not count as activity.
+  Report status and the running task count separately to protect active turns.
 - Discover controller reporting config from `AGENTTEAMS_CONTROLLER_URL`,
   `AGENTTEAMS_AUTH_TOKEN` or `AGENTTEAMS_AUTH_TOKEN_FILE`.
 - Keep controller reporting as a bypass path: report failures are logged but do
