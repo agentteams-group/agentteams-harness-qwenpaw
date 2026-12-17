@@ -19,16 +19,23 @@ def test_subagent_batch_projects_its_tasks_on_the_same_progress_step(wrapped):
         display = MatrixProgress(send, 'run')
         def envelope(**data):
             return SimpleNamespace(content=[SimpleNamespace(data=dict(call_id='child', name='spawn_subagent', **data))])
-        batch = [{'task': '扫描目录'}, {'task': '检查测试\n附加说明'}]
+        batch = [{'task': '扫描目录', 'name': 'Scanner'}, {'task': '检查测试\n附加说明'}]
         await display.tool(envelope(arguments={'batch': json.dumps(batch) if wrapped else batch}), finished=False)
-        await display.tool(envelope(state='success', output='accepted'), finished=True)
+        await display.tool(envelope(state='success', output='[1/2] [TASK_ID: abc]\n[SESSION: xyz]\n\n[2/2] ERROR: busy'), finished=True)
         start, edit = [call.args[0] for call in send.await_args_list]
         first = start['org.agentteams.run']['blocks'][0]
         final = edit['m.new_content']['org.agentteams.run']['blocks'][0]
         assert [child['task'] for child in first['subagents']] == ['扫描目录', '检查测试']
         assert len({child['name'] for child in first['subagents']}) == 2
         assert first['subagents'][0]['status'] == 'running'
-        assert final['subagents'][0]['status'] == 'completed'
+        assert [c['status'] for c in final['subagents']] == ['running', 'failed']
+        assert final['subagents'][0]['name'] == 'Scanner'
+        def poll(**data):
+            return SimpleNamespace(content=[SimpleNamespace(data=dict(call_id='check', name='check_agent_task', **data))])
+        await display.tool(poll(arguments={'task_id': 'abc'}), finished=False)
+        await display.tool(poll(state='success', output='[TASK_ID: abc]\n[STATUS: finished]\n\nTask completed.'), finished=True)
+        checked = send.await_args.args[0]['m.new_content']['org.agentteams.run']['blocks'][0]
+        assert checked['subagents'] == [{**first['subagents'][0], 'status': 'completed'}]
         assert first['subagents'][0]['id'] == final['subagents'][0]['id']
         assert first['subagent_action'] == 'spawn_agent'
         assert first['subagent_target'] == final['subagent_target'] == '扫描目录、检查测试'
