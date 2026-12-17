@@ -119,7 +119,7 @@ class MatrixProgress:
                         label = row.get('name') or row.get('agent_name')
                         title = row.get('task')
                         children.append({'id': f'child-{self.child_count}',
-                                         'name': progress_text(label.strip())[:48] if isinstance(label, str) and label.strip() else f'子智能体 {self.child_count}',
+                                         'name': progress_text(label.strip())[:48] if isinstance(label, str) and label.strip() else f'QwenPaw-{self.child_count}',
                                          'task': progress_text(title.strip().split('\n', 1)[0])[:120] if isinstance(title, str) else '',
                                          'status': 'running'})
                     block.update(subagent_action='spawn_agent', subagents=children,

@@ -26,7 +26,7 @@ def test_subagent_batch_projects_its_tasks_on_the_same_progress_step(wrapped):
         first = start['org.agentteams.run']['blocks'][0]
         final = edit['m.new_content']['org.agentteams.run']['blocks'][0]
         assert [child['task'] for child in first['subagents']] == ['扫描目录', '检查测试']
-        assert len({child['name'] for child in first['subagents']}) == 2
+        assert [child['name'] for child in first['subagents']] == ['Scanner', 'QwenPaw-2']
         assert first['subagents'][0]['status'] == 'running'
         assert [c['status'] for c in final['subagents']] == ['running', 'failed']
         assert final['subagents'][0]['name'] == 'Scanner'
