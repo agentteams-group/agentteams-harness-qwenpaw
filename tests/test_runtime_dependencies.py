@@ -12,6 +12,12 @@ def test_qwenpaw_acp_api_is_compatible() -> None:
     assert SetSessionModelResponse is not None
 
 
+def test_controller_can_invoke_the_skill_scanner_without_the_entrypoint() -> None:
+    dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+    path = dockerfile.index("ENV PATH=/opt/venv/qwenpaw/bin:${PATH}")
+    assert dockerfile.index("RUN python3 -c 'from qwenpaw.security.skill_scanner.scanner import SkillScanner; SkillScanner()'") > path
+
+
 def test_worker_and_image_target_qwenpaw_2_2_0() -> None:
     project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")

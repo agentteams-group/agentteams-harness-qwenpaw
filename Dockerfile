@@ -235,6 +235,10 @@ COPY health_adapter.py /opt/agentteams/health_adapter.py
 RUN printf '#!/bin/sh\nexec /opt/venv/qwenpaw/bin/python /opt/agentteams/health_adapter.py "$@"\n' > /opt/agentteams/harness-health \
     && chmod 0755 /opt/agentteams/harness-health
 
+# Controller scans run via container exec without sourcing the entrypoint.
+ENV PATH=/opt/venv/qwenpaw/bin:${PATH}
+RUN python3 -c 'from qwenpaw.security.skill_scanner.scanner import SkillScanner; SkillScanner()'
+
 ENV AGENTTEAMS_WORKER_SKILL_HOT_RELOAD=1
 LABEL io.agentteams.harness.prompt-source="workspace-v1"
 ENTRYPOINT ["/opt/agentteams/scripts/qwenpaw-worker-entrypoint.sh"]
