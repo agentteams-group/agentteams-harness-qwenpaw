@@ -613,6 +613,8 @@ class AgentTeamsMatrixChannel(BaseChannel):
                 "msgtype": "m.notice", "body": text, "org.agentteams.progress_only": True,
                 DIRECT_EXECUTION_KEY: {
                     "run_id": run_id, "status": status,
+                    **({"message_run_id": _run_id(room_id, run_id)}
+                       if os.getenv("AGENTTEAMS_AGENT_ROLE") == "manager" else {}),
                     "capabilities": ["stop", "steer", "steer_media"],
                     "steering_mode": "native" if self._managed_sync and self._managed_sync.messages else "restart",
                     **({"message_id": message_id} if message_id else {}),
@@ -689,6 +691,9 @@ class AgentTeamsMatrixChannel(BaseChannel):
                     meta["direct_supplement_queued"] = True
                     return True
                 await asyncio.to_thread(messages.matrix.message_cancel, current["identity"])
+        outbox = getattr(self._session_receipts, "_manager_outbox", None)
+        if outbox:
+            await asyncio.to_thread(outbox.finish_direct, self._user_id, room_id, run[0])
         if not run[2].cancelling():
             run[2].cancel("user")
         await self._publish_direct_execution(room_id, run[0], "stopping")
@@ -791,11 +796,11 @@ class AgentTeamsMatrixChannel(BaseChannel):
                 yield item
             kind = 'quiet'
         except asyncio.CancelledError:
-            kind = 'cancelled'
+            kind = None if meta.get("resume_on_restart") else 'cancelled'
             raise
         finally:
             display = getattr(self, '_native_progress_by_run', {}).pop(run_id, None)
-            if display:
+            if display and kind:
                 try:
                     await display.finish(kind)
                 except Exception:
@@ -828,6 +833,9 @@ class AgentTeamsMatrixChannel(BaseChannel):
         inputs = meta.get("direct_inputs", payload.get("content_parts", []))
         source_ids = meta.get("session_source_event_ids") or [run_id]
         run = (run_id, meta.get("sender_id", ""), asyncio.current_task(), inputs, source_ids)
+        outbox = getattr(self._session_receipts, "_manager_outbox", None)
+        if outbox and run[1]:
+            await asyncio.to_thread(outbox.start_direct, self._user_id, room_id, run_id, run[1])
         self._direct_runs[room_id] = run
         stream = super()._stream_with_tracker(payload)
         status = "completed"
@@ -836,8 +844,11 @@ class AgentTeamsMatrixChannel(BaseChannel):
             await self._publish_direct_execution(room_id, run_id, "running")
             async for item in stream:
                 yield item
-        except asyncio.CancelledError:
+        except asyncio.CancelledError as exc:
             status = "stopped"
+            if outbox and exc.args != ("user",):
+                meta["resume_on_restart"] = True
+                status = None
             message_id = self._active_thread_roots.get(room_id)
             raise
         except Exception:
@@ -856,7 +867,10 @@ class AgentTeamsMatrixChannel(BaseChannel):
                     await self._send_typing(room_id, False)
                 if self._direct_runs.get(room_id) is run:
                     self._direct_runs.pop(room_id, None)
-                await self._publish_direct_execution(room_id, run_id, status, message_id)
+                if status:
+                    if outbox:
+                        await asyncio.to_thread(outbox.finish_direct, self._user_id, room_id, run_id)
+                    await self._publish_direct_execution(room_id, run_id, status, message_id)
 
     async def _stream_recovered_task(self, payload):
         from task_recovery import RecoveryConflict, RecoveryUnavailable
@@ -964,7 +978,9 @@ class AgentTeamsMatrixChannel(BaseChannel):
 
     def _enqueue_matrix_input(self, payload, turn):
         meta = payload["meta"]
-        if turn or _is_task_coordination(meta):
+        manager_dm = (meta.get("is_dm") and meta.get("event_id") and
+                      os.getenv("AGENTTEAMS_AGENT_ROLE") == "manager" and not _is_assistant_turn(meta))
+        if turn or _is_task_coordination(meta) or manager_dm:
             meta["org.agentteams.run_id"] = _run_id(meta["room_id"], meta["event_id"])
         if turn:
             identity = turn["identity"]
@@ -1631,6 +1647,9 @@ class AgentTeamsMatrixChannel(BaseChannel):
 
     def _mark_channel_ready(self) -> None:
         """Mark Matrix sync ready for worker-level readiness probes."""
+        if self._session_receipts:
+            self._session_receipts.ready = True
+            self._session_receipts.wakeup.set()
         path = self._ready_marker_path()
         if not path:
             return
@@ -2632,6 +2651,8 @@ class AgentTeamsMatrixChannel(BaseChannel):
         Delivered by matrix-nio after Megolm decrypt. File bytes are still
         AES-encrypted; download + decrypt with key/iv/hashes from the event.
         """
+        if (room.room_id, event.event_id) in getattr(self._session_receipts, "interrupted", {}):
+            return
         if self._session_receipts and await self._session_receipts.was_completed(room.room_id, event.event_id):
             return
         if event.sender == self._user_id:
@@ -3111,6 +3132,8 @@ class AgentTeamsMatrixChannel(BaseChannel):
         *,
         prepare=None, input_key=None, turn=None,
     ):
+        if (room.room_id, event.event_id) in getattr(self._session_receipts, "interrupted", {}):
+            return
         if self._session_receipts and await self._session_receipts.was_completed(room.room_id, event.event_id):
             return
         if (getattr(event, "source", {}) or {}).get("content", {}).get("org.agentteams.progress_only") is True:
@@ -3468,6 +3491,8 @@ class AgentTeamsMatrixChannel(BaseChannel):
 
     # pylint: disable=too-many-branches,too-many-statements
     async def _on_room_media_event(self, room: MatrixRoom, event: Any, *, prepare=None, input_key=None, turn=None):
+        if (room.room_id, event.event_id) in getattr(self._session_receipts, "interrupted", {}):
+            return
         if self._session_receipts and await self._session_receipts.was_completed(room.room_id, event.event_id):
             return
         """Handle incoming media messages (image, file, audio, video)."""

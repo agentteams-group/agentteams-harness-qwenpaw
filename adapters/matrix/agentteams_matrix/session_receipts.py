@@ -91,6 +91,8 @@ class SessionReceipts:
         self.flush_lock = asyncio.Lock()
         self.wakeup = asyncio.Event()
         self.task = None
+        self.interrupted = {}
+        self.ready = False
         self._manager_outbox = None
         if os.getenv("AGENTTEAMS_AGENT_ROLE") == "manager":
             from agentteams_receipts import Receipts
@@ -98,6 +100,9 @@ class SessionReceipts:
             self._manager_outbox = Receipts(os.getenv("AGENTTEAMS_WORKER_HOME") or Path.home())
 
     async def start(self):
+        if self._manager_outbox:
+            pending = await asyncio.to_thread(self._manager_outbox.pending_direct, self.channel._user_id)
+            self.interrupted = {(room, event): sender for room, event, sender in pending}
         for path in self.session_dir.rglob("*.json"):
             try:
                 data = json.loads(await asyncio.to_thread(path.read_text))
@@ -218,9 +223,44 @@ class SessionReceipts:
                 if entry in pending:
                     pending.remove(entry)
 
+    async def resume_direct(self):
+        from nio import RoomMessageText, RoomMessageImage, RoomMessageAudio, RoomMessageVideo, RoomMessageFile
+
+        channel = self.channel
+        client = channel._client
+        for key, sender in list(self.interrupted.items()):
+            room, source = key
+            try:
+                if room not in client.rooms:
+                    continue
+                members = await client.joined_members(room)
+                if not hasattr(members, "members"):
+                    continue
+                response = await client.room_get_event(room, source)
+                event = getattr(response, "event", None)
+                if event is None:
+                    continue
+                if ({u.user_id for u in members.members} != {channel._user_id, sender}
+                        or event.event_id != source or event.sender != sender
+                        or not isinstance(event, (RoomMessageText, RoomMessageImage, RoomMessageAudio,
+                                                  RoomMessageVideo, RoomMessageFile))):
+                    await asyncio.to_thread(self._manager_outbox.finish_direct, channel._user_id, room, source)
+                    self.interrupted.pop(key)
+                    continue
+                # Admit through the normal room policy and session. The durable
+                # entry remains until this turn terminates or delivers its reply.
+                self.interrupted.pop(key)
+                handler = channel._on_room_event if isinstance(event, RoomMessageText) else channel._on_room_media_event
+                await handler(client.rooms[room], event)
+            except Exception:
+                self.interrupted[key] = sender
+                logger.warning("Manager direct input recovery deferred", exc_info=True)
+
     async def _run(self):
         while True:
             self.wakeup.clear()
+            if self.ready and self.interrupted:
+                await self.resume_direct()
             await self.flush()
             try:
                 await asyncio.wait_for(self.wakeup.wait(), timeout=10)
