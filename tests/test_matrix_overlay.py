@@ -101,6 +101,11 @@ def _load_overlay_module():
         pass
 
     class _BaseChannel:
+        async def send_content_parts(self, room, parts, meta):
+            for part in parts:
+                if part.text:
+                    await self.send(room, part.text, meta)
+
         async def _on_consume_error(self, _request, _to_handle, _err_text):
             return None
 
@@ -245,12 +250,7 @@ def _make_thread_channel():
     async def _send_message_content(to_handle, event, meta):
         await channel.send(to_handle, event.text, meta)
 
-    async def _send_content_parts(to_handle, parts, meta):
-        for part in parts:
-            await channel.send(to_handle, part.text, meta)
-
     channel.send_message_content = _send_message_content
-    channel.send_content_parts = _send_content_parts
     return module, channel
 
 
@@ -1437,3 +1437,40 @@ def test_managed_reasoning_stream_updates_one_event_and_flushes_the_final_text()
         assert content["org.agentteams.progress_only"]
         assert content["org.agentteams.run"]["blocks"] == [
             {"type": "thinking", "content": text, "isStreaming": streaming}]
+
+
+@pytest.mark.parametrize("caption", ["", "报告已生成"])
+def test_matrix_local_file_has_no_path_announcement(caption):
+    module, channel = _make_thread_channel()
+    sent = []
+
+    async def send(room, text, meta):
+        sent.append(text)
+
+    async def media(room, part, meta):
+        sent.append(part)
+        return "mxc://server/file"
+
+    channel.send = send
+    channel.send_media = media
+    file = SimpleNamespace(type=module.ContentType.FILE, file_url="file:///root/report%20v2.pptx")
+    parts = [SimpleNamespace(type=module.ContentType.TEXT, text=caption), file]
+    asyncio.run(channel.send_content_parts("!room:server", parts, {}))
+    assert sent == ([caption, file] if caption else [file])
+
+
+def test_matrix_failed_upload_does_not_expose_local_path():
+    module, channel = _make_thread_channel()
+    messages = []
+
+    async def send(room, text, meta):
+        messages.append(text)
+
+    async def fail(room, part, meta):
+        return None
+
+    channel.send = send
+    channel.send_media = fail
+    image = SimpleNamespace(type=module.ContentType.IMAGE, image_url="/root/private.png")
+    asyncio.run(channel.send_content_parts("!room:server", [image]))
+    assert messages == ["附件发送失败，请重新发送。"]

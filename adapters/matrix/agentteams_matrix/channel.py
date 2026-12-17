@@ -5893,17 +5893,8 @@ class AgentTeamsMatrixChannel(BaseChannel):
     # Outgoing send — media
     # ------------------------------------------------------------------
 
-    async def send_media(
-        self,
-        to_handle: str,
-        part: Any,
-        meta: Optional[Dict[str, Any]] = None,
-    ) -> Optional[str]:
-        """Upload a local file to Matrix and send as m.image / m.file / etc."""
-        if not self._client:
-            return None
-
-        room_id = (meta or {}).get("room_id") or to_handle
+    @staticmethod
+    def _media_source(part: Any) -> Tuple[str, str]:
         t = getattr(part, "type", None)
 
         # Extract the local file reference from the content part
@@ -5924,8 +5915,43 @@ class AgentTeamsMatrixChannel(BaseChannel):
             )
             matrix_msgtype = "m.file"
         else:
+            return "", ""
+
+        return file_ref or "", matrix_msgtype
+
+    async def send_content_parts(
+        self,
+        to_handle: str,
+        parts: List[Any],
+        meta: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        # BaseChannel appends a text fallback for each media part. Matrix
+        # delivers local files natively, so only pass other parts to it.
+        regular, uploads = [], []
+        for part in parts:
+            ref, _ = self._media_source(part)
+            if ref and urllib.parse.urlsplit(ref).scheme in ("", "file"):
+                uploads.append(part)
+            else:
+                regular.append(part)
+        if regular:
+            await super().send_content_parts(to_handle, regular, meta)
+        for part in uploads:
+            if not await self.send_media(to_handle, part, meta):
+                await self.send(to_handle, "附件发送失败，请重新发送。", meta)
+
+    async def send_media(
+        self,
+        to_handle: str,
+        part: Any,
+        meta: Optional[Dict[str, Any]] = None,
+    ) -> Optional[str]:
+        """Upload a local file to Matrix and send as m.image / m.file / etc."""
+        if not self._client:
             return None
 
+        room_id = (meta or {}).get("room_id") or to_handle
+        file_ref, matrix_msgtype = self._media_source(part)
         if not file_ref:
             return None
 
