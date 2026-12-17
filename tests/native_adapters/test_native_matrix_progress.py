@@ -25,6 +25,11 @@ def test_subagent_batch_projects_its_tasks_on_the_same_progress_step(wrapped):
         start, edit = [call.args[0] for call in send.await_args_list]
         first = start['org.agentteams.run']['blocks'][0]
         final = edit['m.new_content']['org.agentteams.run']['blocks'][0]
+        assert [child['task'] for child in first['subagents']] == ['扫描目录', '检查测试']
+        assert len({child['name'] for child in first['subagents']}) == 2
+        assert first['subagents'][0]['status'] == 'running'
+        assert final['subagents'][0]['status'] == 'completed'
+        assert first['subagents'][0]['id'] == final['subagents'][0]['id']
         assert first['subagent_action'] == 'spawn_agent'
         assert first['subagent_target'] == final['subagent_target'] == '扫描目录、检查测试'
     asyncio.run(check())
