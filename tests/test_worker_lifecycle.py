@@ -124,11 +124,11 @@ def _builtin_plugin_digest(plugin_dir: Path) -> str:
     return digest.hexdigest()
 
 
-def _write_builtin_plugin(root: Path, plugin_id: str, apply_name: str) -> Path:
+def _write_builtin_plugin(root: Path, plugin_id: str, apply_name: str, version: str = "1.0.0") -> Path:
     plugin_dir = root / plugin_id
     plugin_dir.mkdir(parents=True)
     (plugin_dir / "plugin.json").write_text(
-        json.dumps({"id": plugin_id, "name": plugin_id.title(), "version": "1.0.0"}) + "\n",
+        json.dumps({"id": plugin_id, "name": plugin_id.title(), "version": version}) + "\n",
         encoding="utf-8",
     )
     (plugin_dir / "plugin.py").write_text(
@@ -143,6 +143,82 @@ def _write_builtin_plugin(root: Path, plugin_id: str, apply_name: str) -> Path:
         encoding="utf-8",
     )
     return plugin_dir
+
+
+def test_prepare_builtin_plugin_preserves_newer_installed_plugin(tmp_path: Path) -> None:
+    source = _write_builtin_plugin(tmp_path / "image" / "plugins", "qwen-code-bridge", "apply_bundled", version="0.3.0")
+    config = _config(tmp_path)
+    target = _write_builtin_plugin(
+        config.qwenpaw_working_dir / "plugins",
+        "qwen-code-bridge",
+        "apply_uploaded",
+        version="0.4.0",
+    )
+    # QwenPaw's zip install replaces the directory, so the image marker is gone.
+    (target / BUILTIN_QWENPAW_PLUGIN_MARKER).unlink()
+    (target / "plugin.py").write_text("def apply_uploaded():\n    return '0.4.0'\n", encoding="utf-8")
+
+    Worker(config)._prepare_builtin_plugin("qwen-code-bridge", source)
+
+    assert json.loads((target / "plugin.json").read_text(encoding="utf-8"))["version"] == "0.4.0"
+    assert "0.4.0" in (target / "plugin.py").read_text(encoding="utf-8")
+    assert not (target / BUILTIN_QWENPAW_PLUGIN_MARKER).exists()
+
+
+def test_prepare_builtin_plugin_upgrades_older_installed_plugin(tmp_path: Path) -> None:
+    source = _write_builtin_plugin(tmp_path / "image" / "plugins", "qwen-code-bridge", "apply_bundled", version="0.5.0")
+    config = _config(tmp_path)
+    target = _write_builtin_plugin(
+        config.qwenpaw_working_dir / "plugins",
+        "qwen-code-bridge",
+        "apply_old",
+        version="0.4.0",
+    )
+
+    Worker(config)._prepare_builtin_plugin("qwen-code-bridge", source)
+
+    assert json.loads((target / "plugin.json").read_text(encoding="utf-8"))["version"] == "0.5.0"
+    assert "apply_bundled" in (target / "plugin.py").read_text(encoding="utf-8")
+    assert (target / BUILTIN_QWENPAW_PLUGIN_MARKER).read_text(encoding="utf-8").strip() == (
+        source / BUILTIN_QWENPAW_PLUGIN_MARKER
+    ).read_text(encoding="utf-8").strip()
+
+
+def test_prepare_builtin_plugin_refreshes_same_version_image_bundle(tmp_path: Path) -> None:
+    source = _write_builtin_plugin(tmp_path / "image" / "plugins", "qwen-code-bridge", "apply_image", version="1.0.0")
+    (source / "assets" / "builtin.txt").write_text("image build\n", encoding="utf-8")
+    (source / BUILTIN_QWENPAW_PLUGIN_MARKER).write_text(
+        _builtin_plugin_digest(source) + "\n",
+        encoding="utf-8",
+    )
+    config = _config(tmp_path)
+    target = _write_builtin_plugin(
+        config.qwenpaw_working_dir / "plugins",
+        "qwen-code-bridge",
+        "apply_old",
+        version="1.0.0",
+    )
+    # No marker: e.g. the S3 restore lost the deletion that a zip install made.
+    (target / BUILTIN_QWENPAW_PLUGIN_MARKER).unlink()
+
+    Worker(config)._prepare_builtin_plugin("qwen-code-bridge", source)
+
+    assert "apply_image" in (target / "plugin.py").read_text(encoding="utf-8")
+    assert (target / "assets" / "builtin.txt").read_text(encoding="utf-8") == "image build\n"
+    assert (target / BUILTIN_QWENPAW_PLUGIN_MARKER).read_text(encoding="utf-8").strip() == (
+        source / BUILTIN_QWENPAW_PLUGIN_MARKER
+    ).read_text(encoding="utf-8").strip()
+
+
+def test_compare_plugin_versions_orders_release_and_prerelease(tmp_path: Path) -> None:
+    worker = Worker(_config(tmp_path))
+
+    assert worker._compare_plugin_versions("0.4.0", "0.3.0") == 1
+    assert worker._compare_plugin_versions("0.3.0", "0.4.0") == -1
+    assert worker._compare_plugin_versions("0.3.0", "0.3.0") == 0
+    assert worker._compare_plugin_versions("0.4.0-rc1", "0.4.0") == -1
+    assert worker._compare_plugin_versions("", "0.3.0") is None
+    assert worker._compare_plugin_versions("not-a-version", "0.3.0") is None
 
 
 def test_link_workspace_shared_points_to_canonical_shared(tmp_path: Path) -> None:

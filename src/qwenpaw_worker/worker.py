@@ -806,8 +806,16 @@ class Worker:
         )
         try:
             self._validate_builtin_plugin(plugin_name, source_dir)
-            if self._builtin_plugin_current(source_dir, target_dir):
-                self._log_plugin_step_complete(plugin_name, "prepare_builtin", step_started, action="unchanged")
+            action, installed_version, bundled_version = self._builtin_plugin_action(source_dir, target_dir)
+            if action in ("unchanged", "preserved"):
+                self._log_plugin_step_complete(
+                    plugin_name,
+                    "prepare_builtin",
+                    step_started,
+                    action=action,
+                    installed_version=installed_version,
+                    bundled_version=bundled_version,
+                )
                 return
             if target_dir.is_symlink() or target_dir.is_file():
                 target_dir.unlink()
@@ -818,7 +826,70 @@ class Worker:
         except Exception as exc:
             self._log_plugin_step_failed(plugin_name, "prepare_builtin", step_started, exc)
             raise
-        self._log_plugin_step_complete(plugin_name, "prepare_builtin", step_started, action="copied")
+        self._log_plugin_step_complete(
+            plugin_name,
+            "prepare_builtin",
+            step_started,
+            action="copied",
+            installed_version=installed_version,
+            bundled_version=bundled_version,
+        )
+
+    def _builtin_plugin_action(self, source_dir: Path, target_dir: Path) -> tuple[str, str, str]:
+        """Choose between keeping the installed plugin and copying the image baseline.
+
+        The image copy is a baseline, not an owner: an installed plugin whose
+        manifest version is newer than the bundled version is preserved so a
+        module update (or a newer local install) survives worker restarts and
+        runtime-config reapply. Older versions, incomplete installs, and a
+        same-version install whose bytes differ from the image are replaced:
+        the image owns the content of its own version and refreshes it.
+        """
+        bundled_version = self._plugin_manifest_version(source_dir)
+        installed_version = self._plugin_manifest_version(target_dir)
+        if self._builtin_plugin_current(source_dir, target_dir):
+            return "unchanged", installed_version, bundled_version
+        if not self._installed_plugin_complete(target_dir):
+            return "copied", installed_version, bundled_version
+        comparison = self._compare_plugin_versions(installed_version, bundled_version)
+        if comparison is not None and comparison > 0:
+            return "preserved", installed_version, bundled_version
+        return "copied", installed_version, bundled_version
+
+    def _installed_plugin_complete(self, plugin_dir: Path) -> bool:
+        return (
+            plugin_dir.is_dir()
+            and not plugin_dir.is_symlink()
+            and (plugin_dir / "plugin.json").is_file()
+            and (plugin_dir / "plugin.py").is_file()
+        )
+
+    def _plugin_manifest_version(self, plugin_dir: Path) -> str:
+        try:
+            manifest = json.loads((plugin_dir / "plugin.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return ""
+        if not isinstance(manifest, dict):
+            return ""
+        return str(manifest.get("version") or "").strip()
+
+    def _compare_plugin_versions(self, installed: str, bundled: str) -> Optional[int]:
+        if not installed or not bundled:
+            return None
+        try:
+            from packaging.version import Version
+
+            installed_version = Version(installed)
+            bundled_version = Version(bundled)
+        except Exception:
+            # No comparator (or an unparseable manifest): fall back to the
+            # image baseline, exactly as before version-aware syncing.
+            return None
+        if installed_version > bundled_version:
+            return 1
+        if installed_version < bundled_version:
+            return -1
+        return 0
 
     def _validate_builtin_plugin(self, plugin_name: str, plugin_dir: Path) -> None:
         if not plugin_dir.is_dir():

@@ -82,6 +82,15 @@ can use the same plugin upgrade API with a ZIP built here; moving the source
 does not require moving credential files or resetting CLI sessions. The managed
 image continues to install it under `/opt/agentteams/plugins/qwen-code-bridge`.
 
+Image-bundled plugins are a versioned baseline, not a fixed owner. At worker
+startup and on runtime-config reapply, a plugin whose installed manifest
+version is newer than the bundled copy is preserved, so a ZIP install or module
+update survives restarts and runtime apply. Older or incomplete installs are
+repaired from the image, and a same-version plugin whose content differs from
+the image is refreshed from the image while keeping the image marker. The
+installed plugin lives under the worker home's `.qwenpaw/plugins/`, which is
+part of the object-storage sync and therefore survives container recreation.
+
 Matrix key maintenance retains its failure counter for the lifetime of each
 client. Five consecutive failures make channel health unhealthy; a successful
 pass restores healthy status without stopping recovery.

@@ -19,6 +19,11 @@ QwenPaw localhost HTTP API.
 - Start from AgentTeams environment variables and worker arguments.
 - Prepare the QwenPaw working directory and default workspace.
 - Prepare image-bundled TeamHarness, WorkerFlow, and AgentTeams Matrix plugins.
+- Treat image-bundled plugins as a versioned baseline: startup and
+  runtime-config reapply preserve an installed plugin whose manifest version is
+  newer than the image bundle. The image copy is applied when the installed
+  plugin is older, missing, incomplete, or has a different payload at the same
+  version (same-version image refresh); the bundled content keeps its marker.
 - Start the QwenPaw app process.
 - Wait for `/api/version` to report at least `2.2.2.post1`.
 - Apply Agent, Model, MCP, Channel, and ACL desired state through public APIs
@@ -44,6 +49,11 @@ This policy does not disable the ToolGuard or grant all shell commands.
   Background sync and shutdown flush treat the top-level `skills/` mirror as
   read-only. Edits in the native workspace still sync to its own storage path.
 - Persist eligible local runtime changes back to object storage.
+- The worker home includes `.qwenpaw/plugins`, so a plugin installed or
+  upgraded through QwenPaw (for example `qwen-code-bridge`) is persisted in
+  object storage and survives container restart/recreate. Version-aware
+  baseline sync is what keeps that newer installed copy from being overwritten
+  by the image's bundled plugin.
 - Exclude credentials, shared projections, logs, tool results,
   media, file store, and other runtime cache paths from background push.
 

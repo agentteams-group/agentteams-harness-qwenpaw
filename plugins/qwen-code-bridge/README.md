@@ -94,6 +94,13 @@ curl -s http://127.0.0.1:8088/api/qwen-code-bridge/version -H "X-Agent-Id: $AGEN
 - 任务文件是**字段超集**演进（0.2.0 相对 0.1.0 新增 `timeout_s`/`cancel_requested_at`/`signals`/`cancelled_at`），旧版忽略未知字段，回滚无损。
 - 唯一例外：升级期间处于 `cancelling` 的在途任务，0.1.0 不识别该状态——但子进程已收到 SIGTERM（grace 后 SIGKILL），会很快自行结束，不会卡死。
 
+### AgentTeams 托管 Worker：镜像只是基线
+
+- 镜像内置的桥（例如 0.3.0）是**基线版本**。Worker 启动与 runtime 配置重放时会比较 `plugin.json` 的版本：已安装版本更高则**保留**（不再被镜像覆盖）；已安装版本更低、缺失或不完整则用镜像修复；版本相同但内容不同则按镜像刷新（同版本刷新），并保留镜像的 `.agentteams-builtin-plugin.sha256` 标记。
+- 插件安装在 worker home 的 `.qwenpaw/plugins/qwen-code-bridge`，该目录随 worker home 同步到对象存储，容器重启/重建后仍在。升级后用 `GET /api/plugins`（或 controller 的 `GET /api/v1/workers/{name}/plugins`）核对版本。
+- 离线升级：可直接调用 QwenPaw 的 zip 上传接口（`POST /api/plugins/upload?force=true`）。带本地制品源的 controller 构建（dev 分支；v1.2.9 没有）还支持 `source:"local"` + `AGENTTEAMS_PLUGIN_ARTIFACT_DIR`，走 `POST /api/v1/workers/{name}/plugins/install`，请求里指定 `pluginId: "qwen-code-bridge"`（模块键 `qwenpaw-qwencode-bridge`）；详见 AgentTeams 的模块更新文档。
+- 版本低于当前镜像基线的旧 zip 会在下次启动时被基线升级，因此这条路径用于升级/修复，不用于长期降级。
+
 **自打包**（产出 `qwen-code-bridge-<version>.zip` + `sha256sums.txt` + `release-manifest.json`，zip 不含 `__pycache__`/`tests`/`state`/`web-shell/dist`/`*.pyc`/`*.log`）：
 
 ```bash
