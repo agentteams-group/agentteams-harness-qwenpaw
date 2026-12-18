@@ -105,6 +105,8 @@ def test_startup_restore_keeps_retained_wal_commits_and_ignores_old_remote_sidec
     sync._record_pushed('worker', '.qwenpaw/workspaces/default/history.db', __import__('hashlib').sha256(expected).hexdigest())
 
     def mc(*args, **kwargs):
+        if args and args[0] != 'mirror':
+            return subprocess.CompletedProcess(args, 0, stdout='', stderr='')
         exclusions = [args[i + 1] for i, arg in enumerate(args) if arg == '--exclude']
         for name, data in {'history.db': b'old main', 'history.db-wal': b'old wal', 'history.db-shm': b'old shm'}.items():
             relative = '.qwenpaw/workspaces/default/' + name
@@ -148,6 +150,7 @@ def test_background_ignores_shm_but_uploads_committed_wal(tmp_path, monkeypatch,
     monkeypatch.setattr('qwenpaw_worker.sync.COMPARE_CONTENT_MAX_BYTES', limit)
     monkeypatch.setattr(sync, 'ensure_alias', lambda: None)
     reads, snapshots = [], []
+    monkeypatch.setattr(sync, '_publish_metadata', lambda *args, **kwargs: None)
     monkeypatch.setattr(sync, '_cat_bytes', lambda key: reads.append(key))
     monkeypatch.setattr(sync, '_mc', lambda op, source, dest, **kw: snapshots.append(Path(source).read_bytes()))
     writer = sqlite3.connect(db)

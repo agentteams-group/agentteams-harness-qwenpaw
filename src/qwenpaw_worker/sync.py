@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import shutil
 import sqlite3
+import stat
 import subprocess
 import threading
 import tempfile
@@ -31,6 +32,14 @@ PROTECTED_RESTORE_HEADROOM_BYTES = 1024 * 1024
 #: without trusting mtimes.
 SYNC_STATE_VERSION = 1
 
+#: Per-root metadata manifest for POSIX modes and symlinks.  The manifest is
+#: stored inside the worker's existing object prefix because worker credentials
+#: are scoped to ``agents/<name>/*``; it lives in a reserved directory that is
+#: excluded from content restore and every push path, so it never becomes
+#: user-visible worker-home state.
+SYNC_METADATA_VERSION = 1
+SYNC_METADATA_DIR = ".agentteams-sync"
+
 SQLITE_SIDECARS = ("-wal", "-shm", "-journal")
 
 
@@ -49,6 +58,124 @@ def _native_database(path: Path) -> bool:
 def _database_sidecar(path: Path) -> bool:
     return any(path.name.endswith(suffix) and _native_database(path.with_name(path.name[:-len(suffix)]))
                for suffix in SQLITE_SIDECARS)
+
+
+def _safe_relative_parts(value: object) -> Optional[tuple[str, ...]]:
+    """Split a manifest path into safe relative components.
+
+    Both the local tree walk and remote metadata are untrusted input for this
+    function: refuse absolute paths, traversal, empty components and NULs.
+    """
+    if not isinstance(value, str) or not value or "\x00" in value:
+        return None
+    if value.startswith("/") or value.endswith("/"):
+        return None
+    parts = tuple(value.split("/"))
+    if any(part in ("", ".", "..") for part in parts):
+        return None
+    return parts
+
+
+def _is_sync_metadata_path(rel: Path) -> bool:
+    """True for the reserved sync-manifest directory inside a synced root."""
+    return bool(rel.parts) and rel.parts[0] == SYNC_METADATA_DIR
+
+
+def _regular_file_mode(path: Path) -> Optional[int]:
+    """Return the permission bits of a regular file, never following a symlink."""
+    try:
+        info = path.lstat()
+    except OSError:
+        return None
+    if not stat.S_ISREG(info.st_mode):
+        return None
+    return stat.S_IMODE(info.st_mode) & 0o777
+
+
+def _symlink_target_within_root(base: Path, link_path: Path, target: str) -> bool:
+    """True when a symlink target stays inside the mirrored root.
+
+    ``Path.resolve`` follows any symlinks in the target path, so a target that
+    looks relative but traverses a link pointing outside is rejected.  A
+    dangling target is allowed as long as its normalized location stays inside
+    the root (push and restore can be racing).
+    """
+    if not target or "\x00" in target:
+        return False
+    target_path = Path(target)
+    candidate = target_path if target_path.is_absolute() else link_path.parent / target_path
+    try:
+        if os.path.normpath(os.fspath(candidate)) == os.path.normpath(os.fspath(link_path)):
+            return False
+        resolved_base = base.resolve()
+        resolved = candidate.resolve(strict=False)
+    except (OSError, RuntimeError):
+        return False
+    return resolved == resolved_base or resolved_base in resolved.parents
+
+
+def _has_symlink_ancestor(base: Path, parts: tuple[str, ...]) -> bool:
+    """True when an existing parent component of ``parts`` is not a real dir."""
+    current = base
+    for part in parts[:-1]:
+        current = current / part
+        try:
+            info = current.lstat()
+        except FileNotFoundError:
+            return False
+        except OSError:
+            return True
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+            return True
+    return False
+
+
+def _canonical_metadata_bytes(manifest: dict) -> bytes:
+    return (
+        json.dumps(manifest, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        + "\n"
+    ).encode("utf-8")
+
+
+def _normalize_metadata(raw: object) -> Optional[dict]:
+    """Validate a metadata manifest and drop malformed entries."""
+    if not isinstance(raw, dict) or raw.get("version") != SYNC_METADATA_VERSION:
+        return None
+    raw_files = raw.get("files")
+    raw_symlinks = raw.get("symlinks")
+    if not isinstance(raw_files, dict) or not isinstance(raw_symlinks, dict):
+        return None
+    files: dict[str, int] = {}
+    for rel, mode in raw_files.items():
+        if _safe_relative_parts(rel) is None:
+            continue
+        if not isinstance(mode, int) or isinstance(mode, bool):
+            continue
+        if mode < 0 or mode > 0o777:
+            continue
+        files[rel] = mode
+    symlinks: dict[str, str] = {}
+    for rel, target in raw_symlinks.items():
+        if _safe_relative_parts(rel) is None:
+            continue
+        if not isinstance(target, str) or "\x00" in target:
+            continue
+        symlinks[rel] = target
+    return {
+        "version": SYNC_METADATA_VERSION,
+        "files": dict(sorted(files.items())),
+        "symlinks": dict(sorted(symlinks.items())),
+    }
+
+
+def _parse_metadata(data: Optional[bytes]) -> Optional[dict]:
+    if not data:
+        return None
+    try:
+        raw = json.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return None
+    return _normalize_metadata(raw)
 
 
 @contextmanager
@@ -163,6 +290,10 @@ class FileSync:
         # from two threads.
         self._push_lock = threading.Lock()
         self._failed_pushes: set[Path] = set()
+        # Serializes metadata manifest publication and caches the digest the
+        # remote object is known to hold (None: not checked yet).
+        self._metadata_lock = threading.RLock()
+        self._metadata_digest: Optional[str] = None
 
     def _mc(
         self,
@@ -301,6 +432,264 @@ class FileSync:
         logger.debug("mc cat failed component=sync key=%s returncode=%s", key, result.returncode)
         return None
 
+    # ---- POSIX mode + symlink metadata ---------------------------------
+
+    def _metadata_key(self, remote_prefix: Optional[str] = None) -> str:
+        prefix = (self.remote_prefix if remote_prefix is None else remote_prefix).strip("/")
+        return f"{prefix}/{SYNC_METADATA_DIR}/metadata.json"
+
+    def _metadata_scope_excluded(
+        self,
+        path: Path,
+        workspace_prompt: bool = False,
+    ) -> bool:
+        """Metadata follows the same scope as durable background push.
+
+        Paths excluded from content push (credentials, runtime projections,
+        caches, logs, ...) must not receive restored modes or symlinks either:
+        the manifest is not a way to reach local-only state.
+        """
+        return _skip_background_push(path, workspace_prompt)
+
+    def _collect_metadata(self) -> dict:
+        base = self.local_dir
+        files: dict[str, int] = {}
+        symlinks: dict[str, str] = {}
+        if not base.is_dir():
+            return {"version": SYNC_METADATA_VERSION, "files": files, "symlinks": symlinks}
+        workspace_prompt = self._workspace_prompt_enabled()
+        for dirpath, dirnames, filenames in os.walk(base, topdown=True, followlinks=False):
+            directory = Path(dirpath)
+            rel_dir = directory.relative_to(base)
+            kept_dirs: List[str] = []
+            for name in dirnames:
+                rel = rel_dir / name
+                if self._metadata_scope_excluded(rel, workspace_prompt):
+                    continue
+                path = directory / name
+                try:
+                    info = path.lstat()
+                except OSError:
+                    continue
+                if stat.S_ISLNK(info.st_mode):
+                    self._remember_symlink(rel, path, symlinks)
+                elif stat.S_ISDIR(info.st_mode):
+                    kept_dirs.append(name)
+            dirnames[:] = kept_dirs
+            for name in filenames:
+                rel = rel_dir / name
+                if self._metadata_scope_excluded(rel, workspace_prompt):
+                    continue
+                path = directory / name
+                try:
+                    info = path.lstat()
+                except OSError:
+                    continue
+                if stat.S_ISLNK(info.st_mode):
+                    self._remember_symlink(rel, path, symlinks)
+                elif stat.S_ISREG(info.st_mode) and not _database_sidecar(path):
+                    files[rel.as_posix()] = stat.S_IMODE(info.st_mode) & 0o777
+        return {
+            "version": SYNC_METADATA_VERSION,
+            "files": dict(sorted(files.items())),
+            "symlinks": dict(sorted(symlinks.items())),
+        }
+
+    def _remember_symlink(self, rel: Path, path: Path, symlinks: dict) -> None:
+        try:
+            target = os.readlink(path)
+        except OSError:
+            return
+        if not _symlink_target_within_root(self.local_dir, path, target):
+            logger.debug(
+                "symlink outside worker storage root not synced component=sync "
+                "worker=%s path=%s",
+                self.worker_name,
+                rel.as_posix(),
+            )
+            return
+        symlinks[rel.as_posix()] = target
+
+    def _publish_metadata(self, timeout: float | None = None) -> Optional[str]:
+        """Publish the current mode/symlink manifest; returns an error string.
+
+        The manifest is a full, deterministic snapshot of the metadata-bearing
+        parts of the worker root, so a symlink removed locally also disappears
+        from the durable record on the next publish (content's own deletion
+        behaviour is unchanged).
+        """
+        with self._metadata_lock:
+            try:
+                manifest = self._collect_metadata()
+            except OSError as exc:
+                return f"metadata scan failed: {exc}"
+            canonical = _canonical_metadata_bytes(manifest)
+            digest = hashlib.sha256(canonical).hexdigest()
+            if self._metadata_digest == digest:
+                return None
+            key = self._metadata_key()
+            remote_bytes = (
+                self._cat_bytes(key) if timeout is None
+                else self._cat_bytes(key, timeout=timeout)
+            )
+            remote = _parse_metadata(remote_bytes)
+            remote_digest = (
+                hashlib.sha256(_canonical_metadata_bytes(remote)).hexdigest()
+                if remote is not None
+                else None
+            )
+            if remote_digest == digest:
+                self._metadata_digest = digest
+                return None
+            if not remote_bytes and not manifest["files"] and not manifest["symlinks"]:
+                # Nothing to persist and no legacy manifest: keep the bucket
+                # exactly as older workers left it.
+                self._metadata_digest = digest
+                return None
+            try:
+                with tempfile.TemporaryDirectory(prefix="qwenpaw-sync-meta-") as directory:
+                    snapshot = Path(directory) / "metadata.json"
+                    snapshot.write_bytes(canonical)
+                    self._mc(
+                        "cp",
+                        str(snapshot),
+                        self._object_path(key),
+                        timeout=timeout,
+                    )
+            except subprocess.CalledProcessError as exc:
+                return f"metadata upload failed: {_mc_error_message(exc)}"
+            except Exception as exc:
+                return f"metadata upload failed: {exc}"
+            self._metadata_digest = digest
+            logger.debug(
+                "sync metadata published component=sync worker=%s files=%s symlinks=%s",
+                self.worker_name,
+                len(manifest["files"]),
+                len(manifest["symlinks"]),
+            )
+            return None
+
+    def _read_metadata(self, remote_prefix: Optional[str] = None) -> Optional[dict]:
+        return _parse_metadata(
+            self._cat_bytes(self._metadata_key(remote_prefix))
+        )
+
+    def _restore_metadata(self, base: Path, protected: Iterable[str] = ()) -> None:
+        """Apply durable modes/symlinks after content restore.
+
+        A missing or malformed manifest is the pre-metadata state: leave the
+        restored files exactly as the previous code did.  Individual unsafe or
+        malformed entries are skipped, never followed.
+        """
+        try:
+            manifest = self._read_metadata()
+        except Exception as exc:
+            logger.warning(
+                "sync metadata not restored component=sync worker=%s error_type=%s",
+                self.worker_name,
+                type(exc).__name__,
+            )
+            return
+        if not manifest:
+            return
+        workspace_prompt = self._workspace_prompt_enabled()
+        protected_paths = set(protected)
+        applied_modes = 0
+        applied_links = 0
+        skipped = 0
+        symlink_files = set(manifest["symlinks"])
+        for rel in sorted(manifest["files"]):
+            if rel in symlink_files:
+                continue
+            parts = _safe_relative_parts(rel)
+            if parts is None or rel in protected_paths:
+                skipped += 1
+                continue
+            if self._metadata_scope_excluded(Path(rel), workspace_prompt):
+                skipped += 1
+                continue
+            if _has_symlink_ancestor(base, parts):
+                skipped += 1
+                continue
+            path = base.joinpath(*parts)
+            try:
+                info = path.lstat()
+            except OSError:
+                skipped += 1
+                continue
+            if not stat.S_ISREG(info.st_mode):
+                skipped += 1
+                continue
+            mode = manifest["files"][rel] & 0o777
+            if stat.S_IMODE(info.st_mode) == mode:
+                continue
+            try:
+                os.chmod(path, mode)
+                applied_modes += 1
+            except OSError:
+                skipped += 1
+        for rel in sorted(manifest["symlinks"]):
+            parts = _safe_relative_parts(rel)
+            if parts is None or rel in protected_paths:
+                skipped += 1
+                continue
+            if self._metadata_scope_excluded(Path(rel), workspace_prompt):
+                skipped += 1
+                continue
+            target = manifest["symlinks"][rel]
+            if _has_symlink_ancestor(base, parts):
+                skipped += 1
+                continue
+            path = base.joinpath(*parts)
+            if not _symlink_target_within_root(base, path, target):
+                logger.warning(
+                    "unsafe synced symlink target rejected component=sync "
+                    "worker=%s path=%s",
+                    self.worker_name,
+                    rel,
+                )
+                skipped += 1
+                continue
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                info = None
+            except OSError:
+                skipped += 1
+                continue
+            try:
+                if info is not None and stat.S_ISLNK(info.st_mode):
+                    if os.readlink(path) == target:
+                        continue
+                    path.unlink()
+                elif info is not None and stat.S_ISDIR(info.st_mode):
+                    # Never destroy a non-empty directory to satisfy a
+                    # manifest; an empty stale directory is safe to replace.
+                    if any(path.iterdir()):
+                        skipped += 1
+                        continue
+                    path.rmdir()
+                elif info is not None and stat.S_ISREG(info.st_mode):
+                    # Recover state written by older workers that followed the
+                    # symlink and uploaded its target as a regular file.
+                    path.unlink()
+                elif info is not None:
+                    skipped += 1
+                    continue
+                path.parent.mkdir(parents=True, exist_ok=True)
+                os.symlink(target, path)
+                applied_links += 1
+            except OSError:
+                skipped += 1
+        if applied_modes or applied_links or skipped:
+            logger.info(
+                "sync metadata restored component=sync worker=%s modes=%s symlinks=%s skipped=%s",
+                self.worker_name,
+                applied_modes,
+                applied_links,
+                skipped,
+            )
+
     # ---- push manifest / durability (#1391) ---------------------------
 
     def _root_key(self, local_dir: Path) -> str:
@@ -370,6 +759,8 @@ class FileSync:
         for rel, entry in files.items():
             if not isinstance(entry, dict):
                 continue
+            if _is_sync_metadata_path(Path(rel)):
+                continue
             path = base / rel
             if not path.is_file() or path.is_symlink() or _database_sidecar(path):
                 continue
@@ -380,7 +771,13 @@ class FileSync:
                 continue
         return protected
 
-    def _restore_protected(self, base: Path, protected: dict) -> None:
+    def _restore_protected(
+        self,
+        base: Path,
+        protected: dict,
+        protected_modes: Optional[dict] = None,
+    ) -> None:
+        modes = protected_modes or {}
         for rel, content in protected.items():
             path = base / rel
             try:
@@ -397,6 +794,9 @@ class FileSync:
             try:
                 path.parent.mkdir(parents=True, exist_ok=True)
                 tmp_path.write_bytes(content)
+                mode = modes.get(rel)
+                if mode is not None:
+                    os.chmod(tmp_path, mode & 0o777)
                 os.replace(tmp_path, path)
                 if _native_database(path):
                     for suffix in SQLITE_SIDECARS:
@@ -435,6 +835,8 @@ class FileSync:
                 rel = path.resolve().relative_to(local_root).as_posix()
             except ValueError:
                 continue
+            if _is_sync_metadata_path(Path(rel)):
+                continue
             entry = files.get(rel)
             if not isinstance(entry, dict) or not entry.get("sha256"):
                 continue  # never pushed: no base to conflict against
@@ -463,6 +865,8 @@ class FileSync:
             for rel, entry in (roots.get(root) or {}).items():
                 if not isinstance(entry, dict):
                     continue
+                if _is_sync_metadata_path(Path(rel)):
+                    continue
                 path = base / rel
                 if _database_sidecar(path):
                     continue
@@ -490,16 +894,28 @@ class FileSync:
     def _mirror_prefix(self, remote_prefix: str, local_dir: Path) -> None:
         local_dir.mkdir(parents=True, exist_ok=True)
         remote = f"{self.mc_alias}/{self.bucket}/{remote_prefix.strip('/')}/"
+        is_worker_root = Path(local_dir).resolve() == self.local_dir.resolve()
         # #1391: an overwrite mirror must not replace unpushed local work
         # with the older remote copy. Files whose content differs from the
         # last pushed manifest are captured here and restored afterwards.
         root_key = self._root_key(local_dir)
         protected = self._protected_files(root_key, local_dir)
+        protected_modes: dict[str, int] = {}
+        for rel in protected:
+            mode = _regular_file_mode(local_dir / rel)
+            if mode is not None:
+                protected_modes[rel] = mode
         # Startup restore runs before the SDK opens history. Preserve every
         # retained WAL's committed state as a standalone DB before mirroring.
         for path in local_dir.rglob("*"):
+            if is_worker_root and _is_sync_metadata_path(path.relative_to(local_dir)):
+                continue
             if path.is_file() and _native_database(path) and any(Path(str(path) + suffix).exists() for suffix in SQLITE_SIDECARS):
-                protected[path.relative_to(local_dir).as_posix()] = _file_bytes(path)
+                rel = path.relative_to(local_dir).as_posix()
+                protected[rel] = _file_bytes(path)
+                mode = _regular_file_mode(path)
+                if mode is not None:
+                    protected_modes[rel] = mode
         if protected:
             # The old implementation captured dirty files in memory, started
             # the destructive mirror, and only restored in ``finally``.  If
@@ -541,8 +957,11 @@ class FileSync:
                     exclude_args.extend(("--exclude", rel))
         for suffix in SQLITE_SIDECARS:
             exclude_args.extend(("--exclude", ".qwenpaw/workspaces/**/*" + suffix))
+        if is_worker_root:
+            exclude_args.extend(("--exclude", f"{SYNC_METADATA_DIR}/**"))
         for rel in sorted(protected):
             exclude_args.extend(("--exclude", rel))
+        empty_prefix = False
         try:
             for attempt in range(3):
                 try:
@@ -568,19 +987,27 @@ class FileSync:
         except subprocess.CalledProcessError as exc:
             if _looks_like_missing_object_error(exc.stderr):
                 logger.info("storage prefix is empty component=sync remote=%s", remote)
-                return
-            raise RuntimeError(f"mirror storage failed: {_mc_error_message(exc)}") from None
+                empty_prefix = True
+            else:
+                raise RuntimeError(f"mirror storage failed: {_mc_error_message(exc)}") from None
         finally:
             # #1391: restore on every outcome — a partial mirror failure or
             # the empty-prefix branch must not leave the older remote copy
             # over an unpushed local write.
-            self._restore_protected(local_dir, protected)
-        logger.info(
-            "mirrored storage prefix component=sync worker=%s remote=%s local=%s",
-            self.worker_name,
-            remote,
-            local_dir,
-        )
+            self._restore_protected(local_dir, protected, protected_modes)
+        if is_worker_root:
+            # POSIX mode and symlinks travel in a sidecar manifest because
+            # S3 objects do not carry them and ``mc mirror`` neither restores
+            # modes nor creates symlinks.  Apply them only after the content
+            # mirror, and never over an unpushed protected local file.
+            self._restore_metadata(local_dir, protected)
+        if not empty_prefix:
+            logger.info(
+                "mirrored storage prefix component=sync worker=%s remote=%s local=%s",
+                self.worker_name,
+                remote,
+                local_dir,
+            )
 
     def mirror_all(self) -> None:
         self.ensure_alias()
@@ -648,6 +1075,8 @@ class FileSync:
                 raise ValueError(f"path is outside worker storage root: {path}") from None
             if workspace_prompt and rel.as_posix() in _WORKSPACE_PROMPT_FILES:
                 continue
+            if _is_sync_metadata_path(rel):
+                continue
             key = f"{self.remote_prefix}/{rel.as_posix()}"
             data: Optional[bytes] = None
             if path.stat().st_size <= COMPARE_CONTENT_MAX_BYTES:
@@ -686,6 +1115,9 @@ class FileSync:
                     local_sha = hashlib.sha256(remote_after).hexdigest()
             pushed.append(rel.as_posix())
             self._record_pushed("worker", rel.as_posix(), local_sha)
+        error = self._publish_metadata()
+        if error:
+            raise RuntimeError(f"persist file metadata failed: {error}")
         return pushed
 
     def push_directories(self, directories: Iterable[Path]) -> List[str]:
@@ -721,12 +1153,23 @@ class FileSync:
             snapshots: List[tuple[str, str]] = []
             databases: List[Path] = []
             database_excludes: List[str] = []
+            metadata_excludes: List[str] = []
+            symlink_excludes: List[str] = []
             for path in sorted(directory.rglob("*")):
-                if not path.is_file() or path.is_symlink():
+                if path.is_symlink():
+                    # ``mc mirror`` follows symlink-to-file and would upload
+                    # the target's bytes as a regular object.  Symlinks are
+                    # represented in the metadata manifest instead.
+                    symlink_excludes.append(path.relative_to(directory).as_posix())
+                    continue
+                if not path.is_file():
                     continue
                 rel_to_dir = path.relative_to(directory).as_posix()
                 if workspace_prompt and (rel / rel_to_dir).as_posix() in _WORKSPACE_PROMPT_FILES:
                     database_excludes.append(rel_to_dir)
+                    continue
+                if _is_sync_metadata_path(rel / rel_to_dir):
+                    metadata_excludes.append(rel_to_dir)
                     continue
                 if _native_database(path):
                     databases.append(path)
@@ -737,7 +1180,7 @@ class FileSync:
                     continue
                 snapshots.append((rel_to_dir, _sha256_file(path)))
             extra_args: List[str] = []
-            for conflict in [*conflicts, *database_excludes]:
+            for conflict in [*conflicts, *database_excludes, *metadata_excludes, *symlink_excludes]:
                 extra_args.extend(["--exclude", conflict])
             try:
                 self._mc(
@@ -771,6 +1214,9 @@ class FileSync:
                 )
             self.push_paths(path for path in databases if path.relative_to(directory).as_posix() not in conflict_set)
             mirrored.append(rel.as_posix())
+        error = self._publish_metadata()
+        if error:
+            raise RuntimeError(f"persist file metadata failed: {error}")
         return mirrored
 
     # ---- blocking flush barrier (#1391) --------------------------------
@@ -971,9 +1417,27 @@ class FileSync:
                         message = str(exc) or type(exc).__name__
                     errors.append({"path": rel, "error": message})
 
+        conflicts = sum(1 for item in skipped if item.startswith("conflict:"))
+        if local_dir.is_dir() and not timed_out and not errors and conflicts == 0:
+            # The mode/symlink manifest is part of the flush barrier: a
+            # content upload without its manifest would lose executable bits
+            # after a restore, so a failed publication must fail the flush.
+            call_timeout = storage_timeout("file metadata")
+            if deadline is None or call_timeout is not None:
+                try:
+                    metadata_error = self._publish_metadata(timeout=call_timeout)
+                except subprocess.TimeoutExpired:
+                    errors.append({
+                        "path": "file metadata",
+                        "error": f"storage call timed out after {call_timeout:g}s",
+                    })
+                    timed_out = True
+                else:
+                    if metadata_error:
+                        errors.append({"path": "file metadata", "error": metadata_error})
+
         # #1500: ok means nothing is left behind — a conflict or a
         # deadline-aborted scan is a failure even with zero errors.
-        conflicts = sum(1 for item in skipped if item.startswith("conflict:"))
         pending = len(errors) + conflicts
         ok = not errors and conflicts == 0 and not timed_out
         return {
@@ -1047,6 +1511,8 @@ def _skip_background_push(rel: Path, workspace_prompt: bool = False) -> bool:
     rel_path = rel.as_posix()
     if workspace_prompt and rel_path in _WORKSPACE_PROMPT_FILES:
         return True
+    if _is_sync_metadata_path(rel):
+        return True
     excluded_prefixes = (
         "credentials",
         "runtime",
@@ -1088,11 +1554,11 @@ def _push_local_locked(sync: FileSync, since: float = 0) -> List[str]:
     workspace_prompt = sync._workspace_prompt_enabled()
     sync.ensure_alias()
     for path in local_dir.rglob("*"):
-        if not path.is_file() or _database_sidecar(path):
+        if path.is_symlink() or not path.is_file() or _database_sidecar(path):
             continue
         try:
-            stat = path.stat()
-            modified = stat.st_mtime
+            file_stat = path.stat()
+            modified = file_stat.st_mtime
             if _native_database(path):
                 # The shared-memory index changes on reads, without a new commit.
                 for suffix in ("-wal", "-journal"):
@@ -1113,7 +1579,7 @@ def _push_local_locked(sync: FileSync, since: float = 0) -> List[str]:
         key = f"{sync.remote_prefix}/{rel.as_posix()}"
         try:
             data: Optional[bytes] = None
-            if stat.st_size <= COMPARE_CONTENT_MAX_BYTES:
+            if file_stat.st_size <= COMPARE_CONTENT_MAX_BYTES:
                 # #1391: snapshot the bytes before any compare or upload;
                 # the baseline is derived from this content, never from a
                 # re-read at record time.
@@ -1157,6 +1623,21 @@ def _push_local_locked(sync: FileSync, since: float = 0) -> List[str]:
     # The loop advances its timestamp even on partial success. Retry only
     # surviving failed paths, still subject to the normal exclusion rules.
     sync._failed_pushes = failed
+    try:
+        metadata_error = sync._publish_metadata()
+    except Exception as exc:
+        logger.warning(
+            "sync metadata publish failed component=sync worker=%s error_type=%s",
+            sync.worker_name,
+            type(exc).__name__,
+        )
+    else:
+        if metadata_error:
+            logger.warning(
+                "sync metadata not persisted component=sync worker=%s error=%s",
+                sync.worker_name,
+                metadata_error,
+            )
     return pushed
 
 

@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Per-CLI offline bundles for the three registered CLIs
+  (`qwen-code` / `opencode` / `qoder`):
+  `scripts/build-offline-bundle.py` builds a zip containing the
+  dependency closure in a populated npm cache plus a manifest with
+  per-file SHA-256 values and the target platform (`os`/`cpu`/`libc`);
+  `POST /api/qwen-code-bridge/{cli_id}/offline/install` (multipart
+  `file` + `sha256`) validates identity/target/checksums, persists the
+  bundle under the bridge state directory, and installs it with
+  `npm install -g --offline --cache <bundle>/npm-cache`.
+- CLI install prefix now uses `$QWENPAW_WORKING_DIR/.coding-cli` for
+  AgentTeams workers (matching the controller Coding CLI surface) and
+  probes prefer that prefix's binary.
+
 ## 0.3.0 (2026-11-04)
 
 ### Security

@@ -49,7 +49,18 @@ def install_dir() -> Path:
     return state_dir() / "install"
 
 
-__all__ = ["STATE_DIR_ENV", "WORKING_DIR_ENV", "install_dir", "state_dir"]
+def offline_dir() -> Path:
+    """Directory holding imported per-CLI offline bundles."""
+    return state_dir() / "offline"
+
+
+__all__ = [
+    "STATE_DIR_ENV",
+    "WORKING_DIR_ENV",
+    "install_dir",
+    "offline_dir",
+    "state_dir",
+]
 
 
 def _write_credential_file(path, data: bytes) -> None:

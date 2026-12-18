@@ -26,6 +26,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from . import offline
 from .registry import PRESERVE, CliSpec
 from .state import _write_credential_file, install_dir as _default_install_dir
 
@@ -172,9 +173,10 @@ class CodingCliService:
         }
         # Probes must stay snappy for the UI: a version check that takes
         # longer than 10s is treated as "not installed", not waited on.
+        bin_path = self._bin_path(spec)
         proc = await asyncio.to_thread(
             self._run,
-            (spec.bin_name, "--version"),
+            (bin_path, "--version"),
             10.0,
         )
         if proc is not None and proc.returncode == 0:
@@ -222,11 +224,50 @@ class CodingCliService:
         raw = _os.environ.get("QWEN_CODE_BRIDGE_CLI_PREFIX", "").strip()
         if raw:
             return raw
+        # AgentTeams workers set QWENPAW_WORKING_DIR to the persistent worker
+        # home; use the same ``.coding-cli`` prefix as the controller Coding
+        # CLI surface so both management surfaces see the same binaries.
+        working = _os.environ.get("QWENPAW_WORKING_DIR", "").strip()
+        if working:
+            working_abs = _os.path.abspath(_os.path.expanduser(working))
+            if working_abs != "/app/working":
+                return _os.path.join(working_abs, ".coding-cli")
         # QwenPaw containers persist /app/working (qwenpaw-data); keep the
         # CLI next to the bridge data instead of the ephemeral image layer.
         if _os.path.isdir("/app/working"):
             return "/app/working/.qwen-cli"
         return ""
+
+    @classmethod
+    def _bin_path(cls, spec: CliSpec) -> str:
+        """Resolve the installed binary, preferring the persisted prefix."""
+        prefix = cls._cli_prefix()
+        if prefix:
+            candidate = os.path.join(prefix, "bin", spec.bin_name)
+            if os.path.exists(candidate):
+                return candidate
+        return spec.bin_name
+
+    @classmethod
+    def resolve_binary(cls, cli_id: str) -> str:
+        """Absolute path of an installed managed CLI, or "" when absent.
+
+        The persisted install prefix is checked before PATH so the bridge
+        reports/drives the same binary that :meth:`_bin_path` probes and
+        installs.  Callers that also honor the persisted ``qwen_cli`` config
+        should do so first.
+        """
+        from shutil import which
+
+        from .registry import get_cli
+
+        spec = get_cli(cli_id)
+        if spec is None:
+            return ""
+        candidate = cls._bin_path(spec)
+        if candidate != spec.bin_name:
+            return candidate
+        return which(spec.bin_name) or ""
 
     @staticmethod
     def _load_settings(spec: CliSpec) -> dict[str, Any] | None:
@@ -314,6 +355,51 @@ class CodingCliService:
         )
         return task_id
 
+    async def start_offline_install(
+        self,
+        spec: CliSpec,
+        zip_path: str | Path,
+        expected_sha256: str,
+    ) -> tuple[str, dict[str, Any]]:
+        """Validate/persist a per-CLI offline bundle and start installing it.
+
+        The bundle format and security checks live in :mod:`offline`; the
+        install itself is still ``npm install -g --offline`` from the
+        bundle's cached dependency closure. Returns ``(task_id, manifest)``.
+        """
+        if self.running_task_for(spec.id) is not None:
+            raise InstallBusyError(
+                f"An install task for {spec.id} is already running",
+            )
+        manifest = await asyncio.to_thread(
+            offline.import_bundle,
+            spec,
+            zip_path,
+            expected_sha256,
+        )
+        if self.running_task_for(spec.id) is not None:
+            raise InstallBusyError(
+                f"An install task for {spec.id} is already running",
+            )
+        version = str(manifest["version"])
+        task_id = uuid.uuid4().hex
+        self._write_task(task_id, {
+            "task_id": task_id,
+            "cli": spec.id,
+            "mode": "offline",
+            "tag": version,
+            "version": version,
+            "bundle_sha256": offline.normalize_sha256(expected_sha256),
+            "state": "running",
+            "log_tail": "",
+            "started_at": time.time(),
+            "finished_at": None,
+        })
+        asyncio.get_running_loop().create_task(
+            self._run_install(spec, task_id),
+        )
+        return task_id, manifest
+
     async def _run_install(self, spec: CliSpec, task_id: str) -> None:
         task = self._read_task(task_id)
         if task is None:
@@ -327,16 +413,20 @@ class CodingCliService:
                 raise RuntimeError(
                     "npm is not available in this worker",
                 )
-            # ``npm install -g pkg@<tag>`` accepts dist-tags (latest,
-            # nightly) and concrete versions (0.25.0) uniformly, so the
-            # tag is always appended explicitly.
-            version_ref = f"{spec.npm_package}@{task['tag']}"
             prefix = self._cli_prefix()
-            cmd = (
-                ("npm", "install", "-g", "--prefix", prefix, version_ref)
-                if prefix
-                else ("npm", "install", "-g", version_ref)
-            )
+            offline_mode = task.get("mode") == "offline"
+            if offline_mode:
+                cmd = self._offline_install_cmd(spec, task, prefix)
+            else:
+                # ``npm install -g pkg@<tag>`` accepts dist-tags (latest,
+                # nightly) and concrete versions (0.25.0) uniformly, so the
+                # tag is always appended explicitly.
+                version_ref = f"{spec.npm_package}@{task['tag']}"
+                cmd = (
+                    ("npm", "install", "-g", "--prefix", prefix, version_ref)
+                    if prefix
+                    else ("npm", "install", "-g", version_ref)
+                )
             proc = await asyncio.to_thread(self._run, cmd)
             if proc is None:
                 raise RuntimeError("npm failed to start")
@@ -346,11 +436,15 @@ class CodingCliService:
                     -_LOG_TAIL_LIMIT:
                 ]
                 raise RuntimeError(f"npm exit {proc.returncode}")
-            bin_path = (
-                f"{prefix}/bin/{spec.bin_name}"
-                if prefix and os.path.exists(f"{prefix}/bin/{spec.bin_name}")
-                else spec.bin_name
-            )
+            if offline_mode:
+                installed = await asyncio.to_thread(self._installed_version, spec)
+                expected = str(task["version"])
+                if installed != expected:
+                    raise RuntimeError(
+                        f"installed {spec.npm_package} version "
+                        f"{installed or 'unknown'!r} does not match bundle {expected!r}",
+                    )
+            bin_path = self._bin_path(spec)
             check = await asyncio.to_thread(
                 self._run,
                 (bin_path, "--version"),
@@ -359,6 +453,8 @@ class CodingCliService:
                 match = _VERSION_RE.search(check.stdout or "")
                 if match:
                     task["version"] = match.group(1)
+            elif offline_mode:
+                raise RuntimeError("installed CLI failed to report its version")
             task["state"] = "success"
             self._write_task(task_id, task)
         except Exception as exc:  # noqa: BLE001 - report all failures
@@ -367,6 +463,64 @@ class CodingCliService:
         finally:
             task["finished_at"] = time.time()
             self._write_task(task_id, task)
+
+    def _offline_install_cmd(
+        self,
+        spec: CliSpec,
+        task: dict[str, Any],
+        prefix: str,
+    ) -> tuple[str, ...]:
+        """Build the npm command that installs from the imported bundle."""
+        bundle = offline.bundle_dir(
+            spec.id,
+            str(task["version"]),
+            str(task["bundle_sha256"]),
+        )
+        manifest = json.loads(
+            (bundle / "manifest.json").read_text(encoding="utf-8"),
+        )
+        cmd: list[str] = ["npm", "install", "-g"]
+        if prefix:
+            cmd.extend(("--prefix", prefix))
+        cmd.extend((
+            "--offline",
+            "--no-audit",
+            "--no-fund",
+            "--cache",
+            str(bundle / "npm-cache"),
+            "--registry",
+            str(manifest["registry"]),
+        ))
+        target = manifest.get("target") or {}
+        for key in ("os", "cpu", "libc"):
+            value = target.get(key)
+            if value:
+                cmd.append(f"--{key}={value}")
+        # npm >=12 blocks lifecycle scripts by default. Allow exactly the
+        # packages the bundle builder saw carry install/preinstall/postinstall
+        # scripts for this closure; npm 11 ignores the extra allowlist.
+        for package_name in manifest.get("install_scripts") or []:
+            cmd.append(f"--allow-scripts={package_name}")
+        cmd.append(f"{spec.npm_package}@{task['version']}")
+        return tuple(cmd)
+
+    @classmethod
+    def _installed_version(cls, spec: CliSpec) -> str:
+        """Read the installed package.json version (never trusts task text)."""
+        prefix = cls._cli_prefix()
+        if prefix:
+            modules = Path(prefix) / "lib" / "node_modules"
+        else:
+            proc = cls._run(("npm", "root", "-g"))
+            if proc is None or proc.returncode != 0:
+                return ""
+            modules = Path((proc.stdout or "").strip())
+        package_json = modules.joinpath(*spec.npm_package.split("/"), "package.json")
+        try:
+            data = json.loads(package_json.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return ""
+        return str(data.get("version") or "") if isinstance(data, dict) else ""
 
     def install_status(self, task_id: str) -> dict[str, Any] | None:
         return self._read_task(task_id)

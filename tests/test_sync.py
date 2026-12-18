@@ -2,6 +2,7 @@ import asyncio
 import hashlib
 import json
 import os
+import stat
 import subprocess
 import threading
 import time
@@ -11,6 +12,15 @@ from pathlib import Path
 import pytest
 
 from qwenpaw_worker.sync import FileSync, push_local, push_loop
+
+
+METADATA_OBJECT = (
+    "agentteams/agentteams-storage/agents/worker-a/.agentteams-sync/metadata.json"
+)
+
+
+def _without_metadata(values):
+    return [value for value in values if value != METADATA_OBJECT]
 
 
 def _sync(tmp_path: Path) -> FileSync:
@@ -53,6 +63,11 @@ def test_mirror_all_restores_worker_and_shared_storage(tmp_path: Path, monkeypat
             "--exclude", ".qwenpaw/workspaces/**/*-wal",
             "--exclude", ".qwenpaw/workspaces/**/*-shm",
             "--exclude", ".qwenpaw/workspaces/**/*-journal",
+            "--exclude", ".agentteams-sync/**",
+        ),
+        (
+            "cat",
+            METADATA_OBJECT,
         ),
         (
             "mirror",
@@ -285,7 +300,8 @@ def test_push_local_uploads_worker_files_but_skips_controller_owned_state(tmp_pa
     assert not any("credentials" in item for item in pushed)
     assert not any("logs/" in item for item in pushed)
     assert not any("shared/" in item for item in pushed)
-    assert set(uploads) == {f"agentteams/agentteams-storage/agents/worker-a/{path}" for path in expected}
+    assert set(_without_metadata(uploads)) == {f"agentteams/agentteams-storage/agents/worker-a/{path}" for path in expected}
+    assert METADATA_OBJECT in uploads
 
 
 def test_push_paths_persists_selected_migration_files_in_order(tmp_path: Path, monkeypatch) -> None:
@@ -310,10 +326,11 @@ def test_push_paths_persists_selected_migration_files_in_order(tmp_path: Path, m
         ".qwenpaw/workspaces/default/chats.json",
         ".qwenpaw/.copaw-migrated",
     ]
-    assert [args[2] for args in uploads] == [
+    assert _without_metadata([args[2] for args in uploads]) == [
         "agentteams/agentteams-storage/agents/worker-a/.qwenpaw/workspaces/default/chats.json",
         "agentteams/agentteams-storage/agents/worker-a/.qwenpaw/.copaw-migrated",
     ]
+    assert [args[2] for args in uploads][-1] == METADATA_OBJECT
 
 
 def test_push_directories_mirrors_migration_roots(tmp_path: Path, monkeypatch) -> None:
@@ -340,6 +357,7 @@ def test_push_directories_mirrors_migration_roots(tmp_path: Path, monkeypatch) -
             "agentteams/agentteams-storage/agents/worker-a/.qwenpaw/",
             "--overwrite",
         ),
+        ("cat", METADATA_OBJECT),
         (
             "mirror",
             f"{secret_dir}/",
@@ -397,7 +415,10 @@ def test_push_local_skips_older_and_unchanged_files(tmp_path: Path, monkeypatch)
     monkeypatch.setattr(sync, "_mc", fake_mc)
 
     assert push_local(sync, since=100) == ["changed.txt"]
-    assert uploads == ["agentteams/agentteams-storage/agents/worker-a/changed.txt"]
+    assert _without_metadata(uploads) == [
+        "agentteams/agentteams-storage/agents/worker-a/changed.txt"
+    ]
+    assert uploads[-1] == METADATA_OBJECT
 
 
 def test_push_local_compares_small_binary_files_as_bytes(tmp_path: Path, monkeypatch) -> None:
@@ -430,7 +451,10 @@ def test_push_local_compares_small_binary_files_as_bytes(tmp_path: Path, monkeyp
     monkeypatch.setattr(sync, "_mc", fake_mc)
 
     assert push_local(sync, since=0) == ["changed.bin"]
-    assert uploads == ["agentteams/agentteams-storage/agents/worker-a/changed.bin"]
+    assert _without_metadata(uploads) == [
+        "agentteams/agentteams-storage/agents/worker-a/changed.bin"
+    ]
+    assert uploads[-1] == METADATA_OBJECT
 
 
 def test_push_local_uploads_large_files_without_remote_content_compare(tmp_path: Path, monkeypatch) -> None:
@@ -1110,6 +1134,8 @@ def test_worker_sync_preserves_published_skill_package(tmp_path: Path, monkeypat
     else:
         push_local(sync)
 
+    # The sync metadata manifest is an additive reserved object.
+    del remote.objects[prefix + ".agentteams-sync/metadata.json"]
     assert remote.objects == {
         prefix + source + "guide.md": b"newer",
         prefix + source + "new.md": b"added",
@@ -1596,6 +1622,7 @@ def test_audit_wal_upload_verifies_remote_before_recording(tmp_path, monkeypatch
     reads = []
     monkeypatch.setattr(sync, "ensure_alias", lambda: None)
     monkeypatch.setattr(sync, "_workspace_prompt_enabled", lambda: False)
+    monkeypatch.setattr(sync, "_publish_metadata", lambda *args, **kwargs: None)
 
     def mc(op, *args, **kwargs):
         nonlocal remote
@@ -1626,6 +1653,7 @@ def test_multipart_or_opaque_metadata_falls_back_to_exact_bytes(tmp_path, monkey
     calls = []
     monkeypatch.setattr(sync, "ensure_alias", lambda: None)
     monkeypatch.setattr(sync, "_workspace_prompt_enabled", lambda: False)
+    monkeypatch.setattr(sync, "_publish_metadata", lambda *args, **kwargs: None)
 
     def mc(op, *args, **kwargs):
         calls.append(op)
@@ -1656,3 +1684,286 @@ def test_skill_versions_include_nested_files_and_same_length_edits(tmp_path, mon
     assert before["other"] == after["other"]
     del keys["demo/scripts/a.py"]
     assert sync.skill_versions()["demo"] != after["demo"]
+
+# ---------------------------------------------------------------------------
+# POSIX mode + symlink metadata durability
+# ---------------------------------------------------------------------------
+
+
+def _metadata_sync(tmp_path: Path, monkeypatch):
+    sync = _sync(tmp_path)
+    remote = _FlushFakeRemote()
+    monkeypatch.setattr(sync, "ensure_alias", lambda: None)
+    monkeypatch.setattr(sync, "_mc", remote.mc)
+    monkeypatch.setattr(sync, "_cat_bytes", remote.cat)
+    return sync, remote
+
+
+def test_metadata_publishes_modes_and_symlinks_but_not_outside_links(
+    tmp_path: Path, monkeypatch
+) -> None:
+    sync, remote = _metadata_sync(tmp_path, monkeypatch)
+    home = sync.local_dir
+    home.mkdir(parents=True)
+    (home / "run.sh").write_text("#!/bin/sh\n", encoding="utf-8")
+    os.chmod(home / "run.sh", 0o755)
+    (home / "private.txt").write_text("private", encoding="utf-8")
+    os.chmod(home / "private.txt", 0o600)
+    (home / "lib").mkdir()
+    (home / "lib" / "tool.js").write_text("tool", encoding="utf-8")
+    os.chmod(home / "lib" / "tool.js", 0o755)
+    (home / "bin").mkdir()
+    (home / "bin" / "tool").symlink_to("../lib/tool.js")
+    (home / "abs-tool").symlink_to(home / "lib" / "tool.js")
+    (home / "outside").symlink_to("/etc/passwd")
+    (home / "credentials").mkdir()
+    (home / "credentials" / "token").write_text("credential", encoding="utf-8")
+
+    assert set(push_local(sync, since=0)) == {"lib/tool.js", "private.txt", "run.sh"}
+
+    metadata_key = _FlushFakeRemote.full(
+        "agents/worker-a/.agentteams-sync/metadata.json"
+    )
+    manifest = json.loads(remote.objects[metadata_key])
+    assert manifest["files"]["run.sh"] == 0o755
+    assert manifest["files"]["private.txt"] == 0o600
+    assert manifest["files"]["lib/tool.js"] == 0o755
+    assert manifest["symlinks"] == {
+        "abs-tool": str(home / "lib" / "tool.js"),
+        "bin/tool": "../lib/tool.js",
+    }
+    assert "outside" not in manifest["symlinks"]
+    assert not any("credentials" in rel for rel in manifest["files"])
+    # mc would dereference a symlink; the symlink path itself must not be
+    # uploaded as a regular object.
+    assert _FlushFakeRemote.full("agents/worker-a/bin/tool") not in remote.objects
+
+
+def test_metadata_publishes_mode_only_change_without_content_change(
+    tmp_path: Path, monkeypatch
+) -> None:
+    sync, remote = _metadata_sync(tmp_path, monkeypatch)
+    home = sync.local_dir
+    home.mkdir(parents=True)
+    script = home / "mode-only.sh"
+    script.write_text("#!/bin/sh\n", encoding="utf-8")
+    os.chmod(script, 0o600)
+    push_local(sync, since=0)
+
+    metadata_key = _FlushFakeRemote.full(
+        "agents/worker-a/.agentteams-sync/metadata.json"
+    )
+    assert json.loads(remote.objects[metadata_key])["files"]["mode-only.sh"] == 0o600
+
+    os.chmod(script, 0o755)
+    # mtime-based content scanning skips the file; metadata still notices.
+    push_local(sync, since=time.time() + 1000)
+    assert json.loads(remote.objects[metadata_key])["files"]["mode-only.sh"] == 0o755
+
+
+def test_metadata_restore_applies_modes_and_symlinks(tmp_path: Path, monkeypatch) -> None:
+    sync, remote = _metadata_sync(tmp_path, monkeypatch)
+    home = sync.local_dir
+    for rel, data in {
+        "run.sh": b"#!/bin/sh\n",
+        "private.txt": b"secret",
+        "lib/qwen.js": b"js",
+        # Stale object written by an older worker that followed the symlink.
+        "bin/qwen": b"stale-dereferenced-content",
+    }.items():
+        remote.objects[_FlushFakeRemote.full(f"agents/worker-a/{rel}")] = data
+    manifest = {
+        "version": 1,
+        "files": {
+            "run.sh": 0o755,
+            "private.txt": 0o600,
+            "lib/qwen.js": 0o755,
+        },
+        "symlinks": {
+            "bin/qwen": "../lib/qwen.js",
+            "absqwen": str(home / "lib" / "qwen.js"),
+            "newbin/qwen": "../lib/qwen.js",
+            "evil-relative": "../../outside",
+            "evil-absolute": "/etc/passwd",
+        },
+    }
+    remote.objects[
+        _FlushFakeRemote.full("agents/worker-a/.agentteams-sync/metadata.json")
+    ] = json.dumps(manifest).encode("utf-8")
+
+    sync.mirror_all()
+
+    assert stat.S_IMODE((home / "run.sh").stat().st_mode) == 0o755
+    assert stat.S_IMODE((home / "private.txt").stat().st_mode) == 0o600
+    assert stat.S_IMODE((home / "lib" / "qwen.js").stat().st_mode) == 0o755
+    assert (home / "bin" / "qwen").is_symlink()
+    assert os.readlink(home / "bin" / "qwen") == "../lib/qwen.js"
+    assert (home / "absqwen").is_symlink()
+    assert os.readlink(home / "absqwen") == str(home / "lib" / "qwen.js")
+    assert (home / "newbin" / "qwen").is_symlink()
+    assert not (home / "evil-relative").exists()
+    assert not (home / "evil-relative").is_symlink()
+    assert not (home / "evil-absolute").exists()
+    assert not (home / "evil-absolute").is_symlink()
+
+
+def test_metadata_restore_missing_manifest_is_a_legacy_noop(
+    tmp_path: Path, monkeypatch
+) -> None:
+    sync, remote = _metadata_sync(tmp_path, monkeypatch)
+    remote.objects[_FlushFakeRemote.full("agents/worker-a/plain.txt")] = b"plain"
+    sync.mirror_all()
+    assert (sync.local_dir / "plain.txt").read_text(encoding="utf-8") == "plain"
+    assert not (sync.local_dir / "plain.txt").is_symlink()
+    metadata_key = _FlushFakeRemote.full(
+        "agents/worker-a/.agentteams-sync/metadata.json"
+    )
+    assert metadata_key not in remote.objects
+
+
+def test_metadata_restore_never_touches_excluded_paths(
+    tmp_path: Path, monkeypatch
+) -> None:
+    sync, remote = _metadata_sync(tmp_path, monkeypatch)
+    home = sync.local_dir
+    for rel in ("credentials/token", "skills/release/notes.md"):
+        path = home / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("local-secret", encoding="utf-8")
+        os.chmod(path, 0o600)
+    manifest = {
+        "version": 1,
+        "files": {
+            "credentials/token": 0o644,
+            "skills/release/notes.md": 0o644,
+        },
+        "symlinks": {
+            "credentials/link": "../token",
+            "skills/release/link": "../notes.md",
+        },
+    }
+    remote.objects[
+        _FlushFakeRemote.full("agents/worker-a/.agentteams-sync/metadata.json")
+    ] = json.dumps(manifest).encode("utf-8")
+
+    sync.mirror_all()
+
+    assert stat.S_IMODE((home / "credentials" / "token").stat().st_mode) == 0o600
+    assert stat.S_IMODE((home / "skills" / "release" / "notes.md").stat().st_mode) == 0o600
+    assert not (home / "credentials" / "link").is_symlink()
+    assert not (home / "skills" / "release" / "link").is_symlink()
+
+
+def test_metadata_restore_skips_protected_unpushed_file(
+    tmp_path: Path, monkeypatch
+) -> None:
+    sync, remote = _metadata_sync(tmp_path, monkeypatch)
+    home = sync.local_dir
+    home.mkdir(parents=True)
+    script = home / "run.sh"
+    script.write_text("local-new", encoding="utf-8")
+    os.chmod(script, 0o700)
+    sync._record_pushed("worker", "run.sh", hashlib.sha256(b"old").hexdigest())
+    remote.objects[_FlushFakeRemote.full("agents/worker-a/run.sh")] = b"old"
+    remote.objects[
+        _FlushFakeRemote.full("agents/worker-a/.agentteams-sync/metadata.json")
+    ] = json.dumps(
+        {"version": 1, "files": {"run.sh": 0o644}, "symlinks": {}}
+    ).encode("utf-8")
+
+    sync.mirror_all()
+
+    assert script.read_text(encoding="utf-8") == "local-new"
+    assert stat.S_IMODE(script.stat().st_mode) == 0o700
+
+
+def test_metadata_restore_ignores_paths_outside_the_worker_root(
+    tmp_path: Path, monkeypatch
+) -> None:
+    sync, remote = _metadata_sync(tmp_path, monkeypatch)
+    home = sync.local_dir
+    outside = tmp_path / "outside.txt"
+    outside.write_text("outside", encoding="utf-8")
+    os.chmod(outside, 0o644)
+    manifest = {
+        "version": 1,
+        "files": {"../outside.txt": 0o777, "/etc/passwd": 0o777},
+        "symlinks": {"../link": "outside.txt", "a/../b": "x"},
+    }
+    remote.objects[
+        _FlushFakeRemote.full("agents/worker-a/.agentteams-sync/metadata.json")
+    ] = json.dumps(manifest).encode("utf-8")
+
+    sync.mirror_all()
+
+    assert stat.S_IMODE(outside.stat().st_mode) == 0o644
+    assert not (tmp_path / "link").is_symlink()
+    assert not (home / "b").is_symlink()
+
+
+def test_push_directories_excludes_symlinks_from_the_mirror(
+    tmp_path: Path, monkeypatch
+) -> None:
+    sync, remote = _metadata_sync(tmp_path, monkeypatch)
+    work = sync.local_dir / ".qwenpaw"
+    work.mkdir(parents=True)
+    (work / "run.sh").write_text("#!/bin/sh\n", encoding="utf-8")
+    os.chmod(work / "run.sh", 0o755)
+    (work / "link").symlink_to("run.sh")
+    commands = []
+    original_mc = sync._mc
+
+    def recording_mc(*args, **kwargs):
+        commands.append(args)
+        return original_mc(*args, **kwargs)
+
+    monkeypatch.setattr(sync, "_mc", recording_mc)
+
+    assert sync.push_directories([work]) == [".qwenpaw"]
+    mirror = next(args for args in commands if args[0] == "mirror")
+    excluded = [
+        mirror[index + 1]
+        for index, arg in enumerate(mirror)
+        if arg == "--exclude"
+    ]
+    assert "link" in excluded
+    metadata_key = _FlushFakeRemote.full(
+        "agents/worker-a/.agentteams-sync/metadata.json"
+    )
+    manifest = json.loads(remote.objects[metadata_key])
+    assert manifest["symlinks"][".qwenpaw/link"] == "run.sh"
+    assert manifest["files"][".qwenpaw/run.sh"] == 0o755
+    assert _FlushFakeRemote.full("agents/worker-a/.qwenpaw/link") not in remote.objects
+
+
+def test_metadata_restore_applies_when_content_prefix_is_empty(
+    tmp_path: Path, monkeypatch
+) -> None:
+    sync, remote = _metadata_sync(tmp_path, monkeypatch)
+    home = sync.local_dir
+    home.mkdir(parents=True)
+    (home / "lib").mkdir()
+    (home / "lib" / "qwen.js").write_text("js", encoding="utf-8")
+    manifest = {
+        "version": 1,
+        "files": {"lib/qwen.js": 0o755},
+        "symlinks": {"bin/qwen": "../lib/qwen.js"},
+    }
+    remote.objects[
+        _FlushFakeRemote.full("agents/worker-a/.agentteams-sync/metadata.json")
+    ] = json.dumps(manifest).encode("utf-8")
+
+    def missing_content_prefix(*args, **kwargs):
+        if args and args[0] == "mirror" and "agents/worker-a/" in args[1]:
+            raise subprocess.CalledProcessError(
+                1, args, stderr="Object does not exist"
+            )
+        return remote.mc(*args, **kwargs)
+
+    monkeypatch.setattr(sync, "_mc", missing_content_prefix)
+
+    sync.mirror_all()
+
+    assert (home / "lib" / "qwen.js").is_file()
+    assert (home / "bin" / "qwen").is_symlink()
+    assert os.readlink(home / "bin" / "qwen") == "../lib/qwen.js"

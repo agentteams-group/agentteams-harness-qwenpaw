@@ -1963,6 +1963,15 @@ class DispatchService:
                     bin_path = configured
             except Exception:
                 bin_path = None
+            if bin_path is None:
+                try:
+                    from .service import CodingCliService
+
+                    bin_path = (
+                        CodingCliService.resolve_binary("qwen-code") or None
+                    )
+                except Exception:
+                    bin_path = None
         bin_path = bin_path or shutil.which(cli)
         if bin_path is None:
             raise CliNotFoundError(_install_hint(cli))

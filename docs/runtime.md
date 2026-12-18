@@ -46,6 +46,23 @@ This policy does not disable the ToolGuard or grant all shell commands.
 - Persist eligible local runtime changes back to object storage.
 - Exclude credentials, shared projections, logs, tool results,
   media, file store, and other runtime cache paths from background push.
+- Persist POSIX modes and symlinks in a per-root metadata manifest at
+  `<remote-prefix>/.agentteams-sync/metadata.json` (inside the worker prefix,
+  because worker S3 credentials are scoped to `agents/<name>/*` and
+  `shared/*`). The reserved directory is excluded from the content mirror and
+  from every push path, so it never appears in the worker home. S3 objects do
+  not carry POSIX modes, `mc mirror` writes restored files with the process
+  umask (0600 under the worker supervisor's umask 077), and `mc` follows
+  symlink-to-file entries. The manifest therefore stores every synced regular
+  file's permission bits and every in-home symlink target; restore applies
+  `chmod` and recreates symlinks after the content mirror. A missing manifest
+  is the pre-metadata state (restored content is left as before).
+- Symlinks are only synced when their resolved target stays inside the worker
+  home; restore re-validates paths and targets, never follows an existing
+  symlink, never touches local-only/excluded paths, and leaves unpushed
+  protected local files (content and their mode) untouched. Directory modes
+  are not tracked. Mode/symlink changes are published by the same 5 s push
+  loop/flush as content; a content deletion is still not propagated.
 
 ### 1.3 Desired-State Apply
 

@@ -429,6 +429,13 @@ async def _ensure_serve_locked() -> str:
             binary = qwen_cli()
         except Exception:
             binary = ""
+    if not binary:
+        try:
+            from .service import CodingCliService
+
+            binary = CodingCliService.resolve_binary("qwen-code")
+        except Exception:
+            binary = ""
     binary = binary or "qwen"
     if not (os.path.isabs(binary) and os.path.exists(binary)) and shutil.which(binary) is None:
         return ""
@@ -536,6 +543,13 @@ async def web_status() -> dict:
             from .state import qwen_cli
 
             binary = qwen_cli()
+        except Exception:
+            binary = ""
+    if not binary:
+        try:
+            from .service import CodingCliService
+
+            binary = CodingCliService.resolve_binary("qwen-code")
         except Exception:
             binary = ""
     binary = binary or "qwen"

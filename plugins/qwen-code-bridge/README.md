@@ -75,6 +75,29 @@ curl -X POST 'http://127.0.0.1:8088/api/plugins/upload?force=true' \
 
 > 上传安装已实测：`loaded=true`，插件目录内含 `web-shell/dist`；`/web/` 200、客户端路由刷新回退正常。
 
+### D. Coding CLI 离线包（air-gap；次要方式）
+
+首选仍是内部 npm 镜像（在 Controller 上设置 `AGENTTEAMS_NPM_REGISTRY`，部署级注入 `NPM_CONFIG_REGISTRY`）。没有镜像时，可为三个受支持 CLI 分别制作离线包，用 bridge 的上传接口装进 Worker：
+
+```bash
+# 1) 在有网机器上按目标平台打包（每个 CLI 一个 zip；输出 manifest.json + package-lock.json + npm-cache/）
+python scripts/build-offline-bundle.py --cli qwen-code --version 0.30.0 --out dist/offline
+python scripts/build-offline-bundle.py --cli opencode  --version 1.19.6 --out dist/offline
+python scripts/build-offline-bundle.py --cli qoder     --version 1.1.112 --out dist/offline
+# 输出 <out>/<cli>-<version>-<os>-<cpu>[-<libc>].zip 与同名 .sha256
+
+# 2) 传到目标 Worker（QwenPaw 控制台登录态；Worker 单注册用户即管理员）
+curl -X POST 'http://127.0.0.1:8088/api/qwen-code-bridge/qwen-code/offline/install' \
+  -H "X-Agent-Id: $AGENT" -F "file=@qwen-code-0.30.0-linux-x64-glibc.zip;type=application/zip" \
+  -F "sha256=$(cut -d' ' -f1 qwen-code-0.30.0-linux-x64-glibc.zip.sha256)"
+# 返回 202 + task_id；GET /{cli_id}/install/{task_id} 查 npm 日志与结果
+```
+
+- 只接受 `qwen-code` / `opencode` / `qoder`：manifest 的 `cli`/`package`/`bin`/`version` 必须与 bridge 注册表一致，`target`（os/cpu/libc）必须与当前 Worker 匹配；zip 整包 SHA-256 必须与请求的 `sha256` 一致，zip 内每个文件都必须出现在 manifest 的 `files`（逐文件 SHA-256/大小校验），且拒绝符号链接、加密条目、路径穿越和未声明文件。
+- 离线包内含该 CLI 的完整依赖闭包（含目标平台的可选包）与 `package-lock.json`；安装时执行 `npm install -g --offline --cache <bundle>/npm-cache --registry <manifest registry>`，并仅对 manifest 声明的、带安装脚本的包放行 `--allow-scripts`（npm 12 默认拦截脚本；npm 11 兼容）。不会执行包之外的自定义脚本。
+- 导入的包持久化在 `<state>/offline/<cli>/<version>/<sha256>/`，同版本不同 SHA 拒绝覆盖（409）。CLI 安装前缀沿用 `QWENPAW_WORKING_DIR/.coding-cli`（与 Controller Coding CLI 面一致）。
+- 运行参数/大小上限：上传 zip ≤ 1 GiB，manifest 逐文件校验总展开 ≤ 3 GiB；无 npm 镜像时这是**次要**路径，镜像仍是主路径。
+
 ## Update & rollback（热更新与回滚）
 
 **升级（zip 热更新，无需重建容器）**：
@@ -194,6 +217,7 @@ curl -X POST http://127.0.0.1:8088/api/qwen-code-bridge/dispatch \
 | GET | `/chat/{chat_id}` · POST `/sidebar` | 会话侧栏（每单会话分组） |
 | GET/PUT | `/{cli_id}/settings` | 各编码 CLI 设置（`qwen-code` / `opencode` / `qoder`） |
 | POST | `/{cli_id}/install`（`202`）· GET `/{cli_id}/install/{task_id}` | CLI 安装（异步任务） |
+| POST | `/{cli_id}/offline/install`（`202`）· GET `/{cli_id}/install/{task_id}` | 上传本 CLI 离线包（zip + `sha256` 表单字段），校验/持久化后异步离线安装 |
 
 > 审批策略即时判定，不存在 pending 态；pending 只用于“需要人回答的问题”（`/dispatch/{task_id}/pending` + `/answer`）。
 

@@ -17,15 +17,18 @@ patterns. Deltas vs upstream:
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import JSONResponse, PlainTextResponse
 from pydantic import BaseModel, Field
 
+from . import offline
 from .dispatch import (
     CliNotFoundError,
     LOG_TAIL_DEFAULT,
@@ -51,6 +54,26 @@ def _get_service() -> CodingCliService:
 def _get_dispatch_service() -> DispatchService:
     """Per-request dispatch service; all state is file-backed."""
     return DispatchService()
+
+
+async def _save_upload(upload: UploadFile, dest: Path) -> str:
+    """Stream an uploaded bundle to *dest*, returning its SHA-256."""
+    digest = hashlib.sha256()
+    total = 0
+    with dest.open("wb") as out:
+        while True:
+            chunk = await upload.read(1 << 20)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > offline.MAX_BUNDLE_BYTES:
+                raise HTTPException(
+                    status_code=413,
+                    detail="offline bundle is too large",
+                )
+            digest.update(chunk)
+            out.write(chunk)
+    return digest.hexdigest()
 
 
 def _require_cli(cli_id: str):
@@ -818,6 +841,62 @@ async def post_coding_cli_install(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {"task_id": task_id, "cli": spec.id, "tag": body.tag}
+
+
+@router.post("/{cli_id}/offline/install", status_code=202)
+async def post_coding_cli_offline_install(
+    cli_id: str,
+    file: UploadFile = File(...),
+    sha256: str = Form(...),
+    service: CodingCliService = Depends(_get_service),
+) -> dict:
+    """Import a per-CLI offline bundle and start an offline install.
+
+    The upload is a ``.zip`` built by ``scripts/build-offline-bundle.py``
+    for this exact CLI/version/platform; ``sha256`` (the zip digest) must
+    match the uploaded bytes. The bundle's manifest is checked against the
+    bridge CLI registry and every file against the manifest. Imported
+    bundles are persisted under the bridge state directory and installed
+    with ``npm install -g --offline``.
+
+    This route sits on the same QwenPaw-authenticated management surface as
+    ``/{cli_id}/install``; QwenPaw's single registered console user is the
+    administrator. The controller's admin-only diagnostics API is not
+    proxied here.
+    """
+    spec = _require_cli(cli_id)
+    dest = offline.new_upload_path()
+    try:
+        actual = await _save_upload(file, dest)
+        try:
+            expected = offline.normalize_sha256(sha256)
+        except offline.BundleError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if not hmac.compare_digest(actual, expected):
+            raise HTTPException(status_code=400, detail="bundle checksum mismatch")
+        try:
+            task_id, manifest = await service.start_offline_install(
+                spec,
+                dest,
+                expected,
+            )
+        except InstallBusyError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except offline.BundleConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except offline.BundleError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    finally:
+        dest.unlink(missing_ok=True)
+    return {
+        "task_id": task_id,
+        "cli": spec.id,
+        "mode": "offline",
+        "tag": manifest["version"],
+        "version": manifest["version"],
+        "bundle_sha256": expected,
+        "state": "running",
+    }
 
 
 @router.get("/{cli_id}/install/{task_id}")

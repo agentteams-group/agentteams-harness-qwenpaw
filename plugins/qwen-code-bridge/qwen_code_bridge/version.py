@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import platform
-import shutil
 import time
 from pathlib import Path
 
@@ -29,7 +28,11 @@ def version_info() -> dict:
     """Payload for ``GET /api/qwen-code-bridge/version``."""
     cli = ""
     try:
-        cli = state.qwen_cli() or shutil.which("qwen") or ""
+        cli = state.qwen_cli()
+        if not cli:
+            from .service import CodingCliService
+
+            cli = CodingCliService.resolve_binary("qwen-code")
     except Exception:
         cli = ""
     return {
