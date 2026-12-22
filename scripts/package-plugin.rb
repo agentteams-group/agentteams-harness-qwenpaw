@@ -55,7 +55,7 @@ declaration_path = out_dir / "native-artifacts.json"
 FileUtils.rm_f(declaration_path) if out_dir.exist?
 
 begin
-  metadata = QwenPawPluginBuilder.plugin_metadata(plugin_dir)
+  metadata = QwenPawPluginBuilder.package_identity(plugin_dir)
 rescue QwenPawPluginBuilder::BuildError => e
   fail!(e.message)
 end
@@ -63,14 +63,17 @@ end
 plugin_root = metadata[:plugin_root]
 name = metadata[:name]
 version = metadata[:version]
+package_id = metadata[:package_id]
+artifact_stem = metadata[:artifact_stem]
+stable_artifact = metadata[:stable_artifact]
 
 out_dir.mkpath
 # Drop zips from an earlier run of this same plugin/version, so a failed run
 # cannot leave stale artifacts next to a missing declaration.
 [
-  out_dir / "#{name}-qwenpaw-#{version}.zip",
-  out_dir / "#{name}-qwenpaw.zip"
-].each { |path| FileUtils.rm_f(path) }
+  out_dir / "#{artifact_stem}-#{version}.zip",
+  (stable_artifact ? out_dir / "#{artifact_stem}.zip" : nil)
+].compact.each { |path| FileUtils.rm_f(path) }
 
 revision = QwenPawPluginBuilder.harness_revision
 if revision.nil? || revision.empty?
@@ -88,7 +91,7 @@ begin
       out_dir: tmp_out
     )
 
-    artifacts = [result[:versioned_zip], result[:stable_zip]].map do |path|
+    artifacts = [result[:versioned_zip], result[:stable_zip]].compact.map do |path|
       source = Pathname.new(path)
       target = out_dir / source.basename
       FileUtils.rm_f(target)

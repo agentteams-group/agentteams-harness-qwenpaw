@@ -370,3 +370,52 @@ def test_missing_harness_revision_fails_closed(tmp_path: Path) -> None:
     assert result.returncode != 0
     assert "revision" in (result.stdout + result.stderr).lower()
     assert not (out / "native-artifacts.json").exists()
+
+
+def test_package_plugin_builds_matrix_native_archive(tmp_path: Path) -> None:
+    _require_packaging_tools()
+    bundle = plugin_bundle("agentteams-matrix")
+    name, version = _manifest_metadata(bundle)
+    assert name == "agentteams-matrix"
+
+    out = tmp_path / "out"
+    result = _run_package(bundle, out)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+    declaration = json.loads((out / "native-artifacts.json").read_text(encoding="utf-8"))
+    assert declaration["plugin"] == {"name": name, "version": version}
+    assert declaration["harness"] == {"name": "qwenpaw", "revision": _expected_revision()}
+    expected_artifacts = [f"agentteams-matrix-channel-{version}.zip"]
+    assert sorted(artifact["name"] for artifact in declaration["artifacts"]) == expected_artifacts
+    for artifact in declaration["artifacts"]:
+        path = out / artifact["name"]
+        assert path.is_file()
+        assert _sha256(path) == artifact["sha256"]
+    assert not (out / "agentteams-matrix-channel.zip").exists()
+
+    root = "agentteams-matrix-channel"
+    with zipfile.ZipFile(out / f"agentteams-matrix-channel-{version}.zip") as archive:
+        names = set(archive.namelist())
+        assert f"{root}/plugin.json" in names
+        assert f"{root}/plugin.py" in names
+        assert f"{root}/agentteams_matrix/channel.py" in names
+        assert f"{root}/core/core.py" in names
+        assert f"{root}/core/interfaces.py" in names
+        assert f"{root}/plugin.yaml" not in names
+        plugin_manifest = json.loads(archive.read(f"{root}/plugin.json"))
+        assert plugin_manifest["id"] == "agentteams-matrix-channel"
+        assert plugin_manifest["version"] == version
+        assert plugin_manifest["name"] == "AgentTeams Matrix Channel"
+        assert plugin_manifest["type"] == "channel"
+        assert plugin_manifest["entry"] == {"backend": "plugin.py"}
+        assert archive.read(f"{root}/plugin.py") == (ROOT / "adapters/matrix/plugin.py").read_bytes()
+        assert archive.read(f"{root}/core/core.py") == (bundle / "core/core.py").read_bytes()
+        for entry in names:
+            assert "/adapters/" not in entry, entry
+            assert not entry.startswith("/"), entry
+            assert str(ROOT) not in entry, entry
+        for entry in names:
+            if entry.endswith("/"):
+                continue
+            assert str(ROOT).encode("utf-8") not in archive.read(entry), entry
+    assert str(ROOT) not in json.dumps(declaration)

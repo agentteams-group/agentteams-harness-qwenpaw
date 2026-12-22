@@ -23,8 +23,10 @@ make -C <harness> package-plugin PLUGIN_DIR=<bundle dir> OUT_DIR=<output dir>
 - `OUT_DIR` receives the archives and the declaration. It is created if
   missing.
 - The Harness resolves the adapter from `plugin.yaml` `metadata.name`
-  (`adapters/<name>/`). Supported plugins are `teamharness` and
-  `workerflow`; an unsupported plugin or incomplete adapter fails clearly.
+  (`adapters/<name>/`, or the unique adapter whose `adapter.json` declares
+  `plugin: <name>`). Supported plugins are `teamharness`, `workerflow`, and
+  `agentteams-matrix`; an unsupported plugin or incomplete adapter fails
+  clearly.
 - `make -n package-plugin` succeeds as a capability probe (Core uses it before
   invoking the entry).
 
@@ -65,6 +67,15 @@ Outputs in `OUT_DIR`:
 Artifact names are maintained for image/install compatibility:
 `teamharness-qwenpaw-<version>.zip`, `teamharness-qwenpaw.zip`,
 `workerflow-qwenpaw-<version>.zip` and `workerflow-qwenpaw.zip`.
+For the Matrix channel bundle (`metadata.name: agentteams-matrix`), the
+adapter at `adapters/matrix/adapter.json` declares `packageId:
+agentteams-matrix-channel`, `artifactStem: agentteams-matrix-channel`,
+`packageRoot: agentteams-matrix-channel`, and `stableArtifact: false`. Its
+artifact is `agentteams-matrix-channel-<version>.zip` with the payload under
+`agentteams-matrix-channel/`, matching the existing Millforge release layout.
+The payload copies the bundle's `core/` directory plus the Harness `plugin.py`
+/ `agentteams_matrix/` adapter files; the declared plugin name remains
+`agentteams-matrix`.
 
 Failure behaviour is fail-closed: a missing or invalid plugin manifest, unknown
 adapter, missing adapter file/configuration, missing bundle entry, failed
@@ -81,6 +92,12 @@ Each plugin id maps to `adapters/<name>/`:
   (`copy`), optional public skill export (`publicSkills`), optional skill
   aliases (`skillAliases`), validator, and the QwenPaw `plugin.json` metadata
   (`manifest`).
+  `packageId` overrides the QwenPaw manifest id and artifact stem when it
+  differs from the bundle name (the Matrix channel maps `agentteams-matrix` to
+  `agentteams-matrix-channel`). `assetDir: "."` places bundle entries at the
+  package root; `bundleEntries` selects which bundle entries are copied
+  (default `plugin.yaml`, `prompts`, `skills`, `mcp`; the Matrix channel uses
+  `core`).
 - `plugin.py` and any other adapter runtime files.
 - `scripts/validate-qwenpaw-plugin.rb` — validates the generated package
   (layout, version match, Python syntax) before it is zipped.

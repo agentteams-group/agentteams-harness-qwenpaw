@@ -83,14 +83,36 @@ module QwenPawPluginBuilder
     end
 
     root = adapters_root / name
-    unless root.directory?
-      available = Dir.glob((adapters_root / "*" / ADAPTER_CONFIG).to_s).map do |path|
-        File.basename(File.dirname(path))
-      end.sort
-      hint = available.empty? ? "none" : available.join(", ")
-      raise BuildError, "no QwenPaw adapter for plugin '#{name}' in #{adapters_root} (available adapters: #{hint})"
+    return root if root.directory?
+
+    available = Dir.glob((adapters_root / "*" / ADAPTER_CONFIG).to_s).sort
+    matches = available.select do |path|
+      begin
+        JSON.parse(File.read(path, encoding: "UTF-8"))["plugin"].to_s.strip == name
+      rescue StandardError
+        false
+      end
     end
-    root
+    return Pathname.new(matches.first).dirname if matches.length == 1
+
+    hint = available.empty? ? "none" : available.map { |path| File.basename(File.dirname(path)) }.join(", ")
+    raise BuildError, "no QwenPaw adapter for plugin '#{name}' in #{adapters_root} (available adapters: #{hint})"
+  end
+
+  def adapter_package_id(config, name)
+    package_id = (config["packageId"] || name).to_s.strip
+    raise BuildError, "unsafe QwenPaw packageId in adapter configuration: #{package_id.inspect}" unless SAFE_NAME.match?(package_id)
+    package_id
+  end
+
+  def adapter_artifact_stem(config, package_id)
+    stem = (config["artifactStem"] || "#{package_id}-qwenpaw").to_s.strip
+    raise BuildError, "unsafe QwenPaw artifactStem in adapter configuration: #{stem.inspect}" unless SAFE_NAME.match?(stem)
+    stem
+  end
+
+  def adapter_stable_artifact?(config)
+    config.fetch("stableArtifact", true) != false
   end
 
   def load_adapter_config(adapter_root, name)
@@ -112,11 +134,26 @@ module QwenPawPluginBuilder
     plugin_manifest = config["manifest"]
     raise BuildError, "missing manifest metadata in #{config_path}" unless plugin_manifest.is_a?(Hash)
 
+    package_id = adapter_package_id(config, name)
     manifest_id = plugin_manifest["id"].to_s.strip
-    unless manifest_id == name
-      raise BuildError, "QwenPaw adapter #{adapter_root} manifest id '#{manifest_id}' does not match plugin '#{name}'"
+    unless manifest_id == package_id
+      raise BuildError, "QwenPaw adapter #{adapter_root} manifest id '#{manifest_id}' does not match package id '#{package_id}' for plugin '#{name}'"
     end
     config
+  end
+
+  def package_identity(plugin_dir)
+    metadata = plugin_metadata(plugin_dir)
+    adapter_root = resolve_adapter_root(metadata[:name])
+    config = load_adapter_config(adapter_root, metadata[:name])
+    package_id = adapter_package_id(config, metadata[:name])
+    metadata.merge(
+      package_id: package_id,
+      artifact_stem: adapter_artifact_stem(config, package_id),
+      stable_artifact: adapter_stable_artifact?(config),
+      adapter_root: adapter_root,
+      config: config
+    )
   end
 
   def build(plugin_dir:, out_dir:, adapter_root: nil)
@@ -126,38 +163,52 @@ module QwenPawPluginBuilder
 
     adapter_root = resolve_adapter_root(name, adapter_root)
     config = load_adapter_config(adapter_root, name)
+    package_id = adapter_package_id(config, name)
+    artifact_stem = adapter_artifact_stem(config, package_id)
+    stable_artifact = adapter_stable_artifact?(config)
 
     out_dir = Pathname.new(out_dir.to_s).expand_path
     out_dir.mkpath
-    package_name = "#{name}-qwenpaw-#{version}"
-    out_zip = out_dir / "#{package_name}.zip"
-    stable_zip = out_dir / "#{name}-qwenpaw.zip"
+    package_name = (config["packageRoot"] || "#{package_id}-qwenpaw-#{version}").to_s.strip
+    raise BuildError, "unsafe packageRoot in adapter configuration: #{package_name.inspect}" unless SAFE_NAME.match?(package_name)
+    out_zip = out_dir / "#{artifact_stem}-#{version}.zip"
+    out_filename = out_zip.basename.to_s
+    stable_zip = stable_artifact ? out_dir / "#{artifact_stem}.zip" : nil
     FileUtils.rm_f(out_zip)
+    FileUtils.rm_f(stable_zip) if stable_zip
 
-    build_package(plugin_root, adapter_root, config, name, version, package_name, out_zip)
-    FileUtils.cp(out_zip, stable_zip)
+    build_package(plugin_root, adapter_root, config, name, version, package_id, package_name, out_zip)
+    FileUtils.cp(out_zip, stable_zip) if stable_zip
 
     {
       name: name,
+      package_id: package_id,
       version: version,
       package_name: package_name,
       versioned_zip: out_zip.to_s,
-      stable_zip: stable_zip.to_s
+      stable_zip: stable_zip&.to_s
     }
   end
 
-  def build_package(plugin_root, adapter_root, config, name, version, package_name, out_zip)
-    asset_dir_name = (config["assetDir"] || name).to_s
-    if asset_dir_name.empty? || asset_dir_name.include?("/") || asset_dir_name == "." || asset_dir_name == ".."
+  def build_package(plugin_root, adapter_root, config, name, version, package_id, package_name, out_zip)
+    asset_dir_name = (config.key?("assetDir") ? config["assetDir"] : name).to_s
+    unless asset_dir_name == "." || SAFE_NAME.match?(asset_dir_name)
       raise BuildError, "unsafe adapter assetDir: #{asset_dir_name.inspect}"
     end
     adapter_files = Array(config["copy"]).map(&:to_s)
     raise BuildError, "QwenPaw adapter #{adapter_root} declares no adapter files (copy)" if adapter_files.empty?
+    bundle_entries = Array(config["bundleEntries"] || BUNDLE_ENTRIES).map(&:to_s)
+    raise BuildError, "QwenPaw adapter #{adapter_root} declares no bundle entries" if bundle_entries.empty?
+    bundle_entries.each do |entry|
+      if entry.empty? || entry.start_with?("/") || entry.split("/").include?("..")
+        raise BuildError, "unsafe bundle entry in #{adapter_root} adapter configuration: #{entry.inspect}"
+      end
+    end
 
     plugin_manifest = config.fetch("manifest")
     begin
       qwenpaw_manifest = {
-        "id" => plugin_manifest.fetch("id"),
+        "id" => package_id,
         "name" => plugin_manifest.fetch("name"),
         "version" => version,
         "type" => plugin_manifest.fetch("type", "general"),
@@ -176,11 +227,11 @@ module QwenPawPluginBuilder
     Dir.mktmpdir("#{name}-qwenpaw-") do |tmp|
       tmp_root = Pathname.new(tmp)
       staging = tmp_root / package_name
-      asset_dir = staging / asset_dir_name
       staging.mkpath
+      asset_dir = asset_dir_name == "." ? staging : staging / asset_dir_name
       asset_dir.mkpath
 
-      BUNDLE_ENTRIES.each do |entry|
+      bundle_entries.each do |entry|
         copy_entry(plugin_root, asset_dir, entry, "plugin bundle entry")
       end
       apply_public_skills(plugin_root, asset_dir, config["publicSkills"])
