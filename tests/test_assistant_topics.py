@@ -74,3 +74,18 @@ class PurgeTests(IsolatedAsyncioTestCase):
                     ws.session.save_dir = directory
                     result = await client.post("/context/purge", json={"room_id": room}, headers={"Authorization": signed})
                     self.assertEqual(result.status_code, status)
+
+
+class StandaloneTests(IsolatedAsyncioTestCase):
+    async def test_unmanaged_channel_needs_no_private_room_module(self):
+        import os
+        import sys
+        from unittest.mock import patch
+        from agentteams_matrix import channel
+
+        with patch.dict(os.environ), patch.dict(sys.modules, {"agentteams_matrix.assistant_topics": None}), \
+                patch.object(channel, "__package__", ""):
+            os.environ.pop("TEAMHARNESS_RUNTIME_CONFIG", None)
+            self.assertEqual(await channel._private_admission(True, "!r:s", "@a:s", "@b:s"), "ordinary")
+            os.environ["TEAMHARNESS_RUNTIME_CONFIG"] = "managed"
+            self.assertEqual(await channel._private_admission(False, "!r:s", "@a:s", "@b:s"), "ordinary")
