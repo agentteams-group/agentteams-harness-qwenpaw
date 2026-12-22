@@ -3135,7 +3135,7 @@ class AgentTeamsMatrixChannel(BaseChannel):
         control = content.get("org.agentteams.coordination")
         meta = control.get("channel_meta", {}) if isinstance(control, dict) else {}
         assignment = meta.get("teamharness_coordination", {}) if isinstance(meta, dict) else {}
-        if isinstance(assignment, dict) and assignment.get("kind") in {"assistant_digest", "handoff"}:
+        if isinstance(assignment, dict) and assignment.get("kind") in {"assistant_digest", "handoff", "task_persist"}:
             await self._on_room_event(room, event)
 
     async def _on_room_event(
@@ -3155,7 +3155,7 @@ class AgentTeamsMatrixChannel(BaseChannel):
         control = content.get("org.agentteams.coordination")
         control_meta = control.get("channel_meta", {}) if isinstance(control, dict) else {}
         assignment = control_meta.get("teamharness_coordination", {}) if isinstance(control_meta, dict) else {}
-        assistant_control = isinstance(assignment, dict) and assignment.get("kind") == "assistant_digest"
+        assistant_control = isinstance(assignment, dict) and assignment.get("kind") in {"assistant_digest", "task_persist"}
         verified_control = None
         if (self._task_execution or assistant_control) and "org.agentteams.coordination" in content:
             from task_coordination import notification, IgnoredNotification
@@ -3191,6 +3191,7 @@ class AgentTeamsMatrixChannel(BaseChannel):
             if not isinstance(control_text, str):
                 return
             expected_session = {
+                "task_persist": "coordination-persist:" + str(assignment.get("id", "")),
                 "assistant_digest": "coordination-assistant:" + str(assignment.get("id", "")),
                 "handoff": "coordination-handoff:" + str(assignment.get("id", "")),
                 "task_assigned": "coordination-task:" + str(assignment.get("task_id", "")) + ":" + str(assignment.get("delivery_id", "")),
@@ -3212,7 +3213,7 @@ class AgentTeamsMatrixChannel(BaseChannel):
         teamharness_self_trigger = None
         if sender_id == self._user_id:
             teamharness_self_trigger = self._teamharness_self_trigger(room_id, event)
-            if control is not None and assignment.get("kind") in {"assistant_digest", "handoff", "task_assigned", "task_submitted", "project_ready", "main_task_ready"}:
+            if control is not None and assignment.get("kind") in {"assistant_digest", "task_persist", "handoff", "task_assigned", "task_submitted", "project_ready", "main_task_ready"}:
                 # The runtime hook verifies self-addressed execution/closure
                 # against the Controller receipt and current task before inference.
                 teamharness_self_trigger = {"type": "project_ready", "kind": "coordination"}

@@ -185,6 +185,18 @@ def _record_phase_error(result: Any) -> None:
         phase["failed"] = True
 
 
+async def _persist_room_allowed(request, task_id):
+    """Only a current Team Admin input may change this room's main watch."""
+    room = _room_id(request)
+    if not task_id or not room or _request_meta(request).get("teamharness_coordination"):
+        return False
+    # The intake hook filters this list using the registered Team Admin.
+    if not any(source.get("roomId") == room for source in _creation_sources.get() or []):
+        return False
+    binding = await asyncio.to_thread(_controller_json, "tasks/room-context?roomId=" + urllib.parse.quote(room, safe=""))
+    return binding.get("taskId") == task_id
+
+
 def _sanitizer_factory(_ctx: Any, _agent_config: Any):
     try:
         from agentscope.middleware import MiddlewareBase
@@ -664,6 +676,17 @@ def _sanitizer_factory(_ctx: Any, _agent_config: Any):
             if task_tool and isinstance(args, dict):
                 args = {key: value for key, value in args.items() if key not in {"_nativeSource", "_nativeRunId"}}
                 call.input = json.dumps(args, ensure_ascii=False) if json_input else args.copy()
+                if args.get("action") == "persist":
+                    request = getattr(_ctx, "request", None)
+                    turn = _ctx.extras.get("persistTurn") if _ctx is not None else None
+                    if (turn and args.get("mode") == "off" and args.get("taskId") == turn.get("taskId")
+                            and turn.get("generation")):
+                        args["generation"] = turn["generation"]
+                        call.input = json.dumps(args, ensure_ascii=False) if json_input else args.copy()
+                    elif turn or not await _persist_room_allowed(request, args.get("taskId")):
+                        from agentscope.tool import ToolResponse
+                        yield ToolResponse(state="error", content=[{"type":"text","text":"请由团队管理员在对应的主任务房间中设置持续模式。"}])
+                        return
                 if _ctx is not None and args.get("action") in {"plan", "accept", "reject"}:
                     run = _request_meta(_ctx.request).get("org.agentteams.run_id")
                     if run:
@@ -1061,7 +1084,7 @@ async def _prepare_public_task_event(ctx: Any, event: dict) -> None:
     common = _task_context_module()
     prepared = {"planning": sorted(_planning_tasks.get())} if kind == "handoff" else {}
     if kind != "handoff":
-        if kind == "main_task_ready":
+        if kind in {"main_task_ready", "task_persist"}:
             # The public MCP tool returns a node page. Verify all submissions
             # against the full CLI snapshot before projecting the model context.
             result = await asyncio.to_thread(_native_module().task_cli.run, {"action": "get", "taskId": event["main_task_id"]})
@@ -1071,6 +1094,8 @@ async def _prepare_public_task_event(ctx: Any, event: dict) -> None:
         if (_phase_retry.get() or {}).get("failed"):
             return
         prepared = common.prepare(kind, event, result)
+        if kind == "task_persist":
+            ctx.extras["persistTurn"] = prepared["persistTurn"]
         if kind == "task_assigned":
             _bind_public_task_io(ctx, prepared)
         for field, variable in (("execution", _execution_task), ("ack", _ack_scope), ("review", _review_task), ("completion", _completion_task)):
@@ -1173,7 +1198,7 @@ async def _manager_report_context(ctx: Any) -> bool:
     receipt = {}
     if meta.get("teamharness_matrix_coordination"):
         receipt = await _phase_module().until_available(_controller_json, "coordination/events/" + urllib.parse.quote(api_event.get("id", ""), safe=""))
-        if (api_event.get("kind") not in {"assistant_digest", "handoff", "task_assigned", "task_submitted", "project_ready", "main_task_ready"}
+        if (api_event.get("kind") not in {"assistant_digest", "task_persist", "handoff", "task_assigned", "task_submitted", "project_ready", "main_task_ready"}
                 or receipt.get("actor") != meta.get("sender_id")
                 or receipt.get("recipient") != meta.get("agent_matrix_user_id")
                 or receipt.get("room_id", "") != meta.get("room_id", "")
@@ -1429,7 +1454,7 @@ def _register_coordination_hook(api: Any) -> None:
 
         async def run(self, ctx: Any) -> Any:
             control = _request_meta(ctx.request).get("teamharness_coordination") or {}
-            if control.get("kind") == "assistant_digest":
+            if control.get("kind") in {"assistant_digest", "task_persist"}:
                 # Use the SDK's scheduled lifecycle before its cron/bootstrap
                 # hooks. A background check must not consume Human onboarding.
                 ctx.request.session_source = "cron"
@@ -1489,6 +1514,7 @@ def _register_coordination_hook(api: Any) -> None:
             token = ctx.extras.pop("review_task_token", None)
             if token is not None:
                 _review_task.reset(token)
+            ctx.extras.pop("persistTurn", None)
             token = ctx.extras.pop("completion_task_token", None)
             if token is not None:
                 _completion_task.reset(token)

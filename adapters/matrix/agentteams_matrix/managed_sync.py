@@ -77,7 +77,7 @@ class ManagedNioSync:
             meta = control.get("channel_meta", {}) if isinstance(control, dict) else {}
             assignment = meta.get("teamharness_coordination", {}) if isinstance(meta, dict) else {}
             kind = assignment.get("kind") if isinstance(assignment, dict) else None
-            if kind in ("assistant_digest", "handoff") or (internal and kind in ("task_submitted", "main_task_ready")):
+            if kind in ("assistant_digest", "handoff") or (internal and kind in ("task_submitted", "main_task_ready", "task_persist")):
                 return self.channel._on_room_event
         if isinstance(event, (RoomEncryptedImage, RoomEncryptedAudio, RoomEncryptedVideo, RoomEncryptedFile)):
             return self.channel._on_room_encrypted_media_event
