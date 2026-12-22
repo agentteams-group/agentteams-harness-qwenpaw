@@ -17,6 +17,7 @@ class RoomControl:
     job: asyncio.Task | None = None
     compacting: bool = False
     failed: bool = False
+    retired: bool = False
 
 
 def room_control(tracker, room):
@@ -141,6 +142,34 @@ async def _request(manager, channel, room, action):
     else:
         status = "ready" if usage else "unavailable"
     return {**usage, "status": status}
+
+
+@router.post("/context/purge")
+async def purge_context(request: Request):
+    from .assistant_topics import purge
+
+    manager = request.app.state.multi_agent_manager
+    ws = manager.get_loaded_agent("default")
+    channel = await ws.channel_manager.get_channel("agentteams_matrix") if ws and ws.channel_manager else None
+    token = getattr(channel and channel._client, "access_token", None)
+    try:
+        if not 0 < int(request.headers.get("Content-Length", "0")) <= 4096:
+            return JSONResponse({}, status_code=400)
+        room = (await request.json())["room_id"]
+        if not isinstance(room, str) or not room.startswith("!") or len(room) > 255:
+            return JSONResponse({}, status_code=400)
+    except (KeyError, TypeError, ValueError, RecursionError):
+        return JSONResponse({}, status_code=400)
+    if not token or not hmac.compare_digest(
+        request.headers.get("Authorization", "").encode(),
+        b"Bearer " + hmac.digest(token.encode(), ("agentteams:topic-purge:v1:" + room).encode(), "sha256").hex().encode(),
+    ):
+        return JSONResponse({}, status_code=401)
+    try:
+        ok = await purge(channel, room, room_control(ws.task_tracker, room))
+    except Exception:
+        return JSONResponse({"purged": False}, status_code=503)
+    return JSONResponse({"purged": ok}, status_code=200 if ok else 409)
 
 
 @router.get("/context")
