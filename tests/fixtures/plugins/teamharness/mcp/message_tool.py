@@ -1,0 +1,1 @@
+"""Fixture TeamHarness message tool."""
