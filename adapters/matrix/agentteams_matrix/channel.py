@@ -464,6 +464,10 @@ def _is_task_coordination(meta):
     ).get("kind") in {"handoff", "task_submitted", "main_task_ready"}
 
 
+def _is_inspection(meta):
+    return isinstance(meta, dict) and (meta.get("teamharness_coordination") or {}).get("kind") == "task_persist"
+
+
 def _is_assistant_turn(meta):
     return isinstance(meta, dict) and (meta.get("teamharness_coordination") or {}).get("kind") == "assistant_digest"
 
@@ -4975,7 +4979,7 @@ class AgentTeamsMatrixChannel(BaseChannel):
         send_meta: Dict[str, Any],
     ) -> bool:
         """Consume streaming tool progress without sending Matrix noise."""
-        if _is_assistant_turn(send_meta):
+        if _is_assistant_turn(send_meta) or _is_inspection(send_meta):
             return True
         del request
         if getattr(event, "type", None) != ContentType.DATA:
@@ -5001,6 +5005,12 @@ class AgentTeamsMatrixChannel(BaseChannel):
         if (send_meta.get("task_execution") and
                 (getattr(event, "metadata", None) or {}).get("org.agentteams.native_stop") == "exceed_max_iters"):
             raise NativeIterationLimit("Native Task iteration budget exhausted")
+        if _is_inspection(send_meta):
+            if self._is_message_event(getattr(event, "type", None)):
+                send_meta[_MATRIX_STREAMING_FINAL_TEXT_KEY] = self._text_from_message_event(event)
+            else:
+                send_meta.pop(_MATRIX_STREAMING_FINAL_TEXT_KEY, None)
+            return
         if _is_assistant_turn(send_meta):
             return
         del request
@@ -5092,7 +5102,7 @@ class AgentTeamsMatrixChannel(BaseChannel):
         accumulated_text: str = "",
     ) -> None:
         del request, accumulated_text
-        if _is_assistant_turn(send_meta):
+        if _is_assistant_turn(send_meta) or _is_inspection(send_meta):
             return
         if (send_meta.get("message_execution") or send_meta.get("task_execution")) and stream_type == "message":
             return
@@ -5117,7 +5127,7 @@ class AgentTeamsMatrixChannel(BaseChannel):
         stream_type: str,
         accumulated_text: str = "",
     ) -> None:
-        if (stream_type != "reasoning" or not self.show_thinking or _is_assistant_turn(send_meta)
+        if (stream_type != "reasoning" or not self.show_thinking or _is_assistant_turn(send_meta) or _is_inspection(send_meta)
                 or not (send_meta.get("message_execution") or send_meta.get("task_execution"))
                 or not accumulated_text.strip()):
             return
@@ -5144,6 +5154,10 @@ class AgentTeamsMatrixChannel(BaseChannel):
         accumulated_text: str = "",
     ) -> None:
         del request
+        if _is_inspection(send_meta):
+            if stream_type == "message":
+                send_meta[_MATRIX_STREAMING_FINAL_TEXT_KEY] = accumulated_text or self._text_from_message_event(event)
+            return
         if _is_assistant_turn(send_meta):
             return
         text = (accumulated_text or "").strip()
@@ -5446,6 +5460,13 @@ class AgentTeamsMatrixChannel(BaseChannel):
         send_meta: Dict[str, Any],
     ) -> None:
         """Edit thread root with final reply, or send directly if no thread."""
+        if _is_inspection(send_meta):
+            from leader_room_input import leader_result
+            answer = leader_result(send_meta.pop(_MATRIX_STREAMING_FINAL_TEXT_KEY, "") or "")
+            if answer != "NO_REPLY":
+                await self.send(to_handle, answer, {"room_id": to_handle})
+            await self._send_typing(to_handle, False)
+            return
         if _is_assistant_turn(send_meta):
             await self._send_typing(to_handle, False)
             return
@@ -5578,7 +5599,7 @@ class AgentTeamsMatrixChannel(BaseChannel):
     ) -> None:
         """Edit thread root on error; suppress cancellation noise; mask raw errors before room send."""
         request_meta = getattr(request, "channel_meta", None)
-        if _is_assistant_turn(request_meta):
+        if _is_assistant_turn(request_meta) or _is_inspection(request_meta):
             await self._send_typing(to_handle, False)
             return
         if (request_meta or {}).get("message_execution"):
@@ -5837,7 +5858,7 @@ class AgentTeamsMatrixChannel(BaseChannel):
         text: str,
         meta: Optional[Dict[str, Any]] = None,
     ) -> None:
-        if _is_assistant_turn(meta) and not (meta or {}).get("org.agentteams.approval"):
+        if (_is_assistant_turn(meta) or _is_inspection(meta)) and not (meta or {}).get("org.agentteams.approval"):
             return
         if not self._client:
             logger.error("MatrixChannel: send called but client not ready component=matrix")

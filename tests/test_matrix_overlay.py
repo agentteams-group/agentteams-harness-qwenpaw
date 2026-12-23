@@ -1474,3 +1474,19 @@ def test_matrix_failed_upload_does_not_expose_local_path():
     image = SimpleNamespace(type=module.ContentType.IMAGE, image_url="/root/private.png")
     asyncio.run(channel.send_content_parts("!room:server", [image]))
     assert messages == ["附件发送失败，请重新发送。"]
+
+
+def test_inspection_emits_only_the_explicit_intervention_without_wake_relation():
+    from unittest.mock import AsyncMock
+    _, channel = _make_thread_channel()
+    channel.send = AsyncMock()
+
+    async def run():
+        for answer in ("NO_REPLY", "checking", "PUBLIC_REPLY\nNeed a decision"):
+            meta = {"teamharness_coordination": {"kind": "task_persist"}, "event_id": "$wake"}
+            await channel.on_streaming_start(None, "!room:test", SimpleNamespace(), meta, "message")
+            await channel.on_streaming_end(None, "!room:test", SimpleNamespace(), meta, "message", answer)
+            await channel._on_process_completed(None, "!room:test", meta)
+        channel.send.assert_awaited_once_with("!room:test", "Need a decision", {"room_id": "!room:test"})
+
+    asyncio.run(run())
