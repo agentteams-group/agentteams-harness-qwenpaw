@@ -2,6 +2,7 @@
 import asyncio
 import json
 import logging
+from itertools import islice
 from pathlib import Path
 import re
 import subprocess
@@ -54,6 +55,18 @@ def file_activity(raw):
     except (OSError, ValueError, subprocess.TimeoutExpired):
         pass
     return bounded(info)
+
+
+def text_layout(arguments):
+    """Describe a bounded prefix of a text write without publishing its contents."""
+    for name in ('content', 'new_text', 'new_string', 'new_str', 'text'):
+        value = arguments.get(name)
+        if isinstance(value, str) and value:
+            lines = value.count('\n') + int(not value.endswith('\n'))
+            widths = [min(120, len(match[0].rstrip('\r')))
+                      for match in islice(re.finditer(r'(?m)^[^\n]*', value), min(24, lines))]
+            return {'line_count': lines, 'line_widths': widths}
+    return {}
 
 
 class MatrixProgress:
@@ -148,8 +161,10 @@ class MatrixProgress:
                          'started_at': int(time.time() * 1000)}
                 if data['name'] in ('edit_file', 'write_file') and isinstance(arguments, dict):
                     try:
-                        activity = await asyncio.to_thread(file_activity, arguments.get('file_path'))
+                        activity = await asyncio.to_thread(file_activity, arguments.get('file_path') or arguments.get('path'))
                         if activity:
+                            if block['arguments'].get('truncated'):
+                                activity.update(text_layout(arguments))
                             block['file_activity'] = activity
                     except Exception:
                         logger.debug('File activity unavailable')

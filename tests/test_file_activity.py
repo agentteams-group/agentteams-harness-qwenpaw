@@ -48,10 +48,18 @@ class FileActivityTest(unittest.TestCase):
             for payload, status in [(start, 'running'), (finish['m.new_content'], 'succeeded')]:
                 block = payload['org.agentteams.run']['blocks'][0]
                 self.assertEqual(block['status'], status)
-                self.assertEqual(block['file_activity'], dict(workspace=root.name, branch='feat/login', path='src/login.ts'))
+                self.assertEqual(block['file_activity'], dict(workspace=root.name, branch='feat/login',
+                                                             path='src/login.ts', line_count=1, line_widths=[120]))
 
         with tempfile.TemporaryDirectory() as temp:
             asyncio.run(exercise(Path(temp).resolve()))
+
+    def test_layout_is_bounded_and_format_independent(self):
+        self.assertEqual(progress.text_layout({'new_text': 'abc\r\n\nx\n'}),
+                         {'line_count': 3, 'line_widths': [3, 0, 1]})
+        self.assertEqual(progress.text_layout({'content': 'x\n' * 90}),
+                         {'line_count': 90, 'line_widths': [1] * 24})
+        self.assertEqual(progress.text_layout({'other': 'secret'}), {})
 
     def test_no_host_path(self):
         self.assertIsNone(progress.file_activity('../escape'))
