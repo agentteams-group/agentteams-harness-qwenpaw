@@ -9,16 +9,19 @@ cards and native approval/rejection/expiry receipts. Updating the channel build
 input is required to include the shared ApprovalService bridge; a Dashboard-only
 update cannot resume or reject a native QwenPaw approval waiter.
 
-The managed QwenPaw Task adapter and Matrix channel live in `adapters/`.
-The image combines these runtime adapters with the shared Task and Matrix assets
-from the AgentTeams commit in `versions.env`. Native adapter tests exercise
-that same shared Core checkout.
+The managed QwenPaw Task adapter, WorkerFlow adapter and Matrix channel live in
+`adapters/`; native QwenPaw plugin packaging and installation live in
+`scripts/` (see [the packaging guide](docs/packaging.md)). The image combines
+these runtime adapters with the shared Task and Matrix assets from the
+AgentTeams commit in `versions.env`. Native adapter tests exercise that same
+shared Core checkout.
 
 ## Scope
 
 `src/qwenpaw_worker/` owns configuration, workspace sync, lifecycle and runtime
 upgrades. `scripts/` contains the entrypoint, compatibility patches, plugin
-loader smoke and upgrade orchestrator. `tests/` preserves the runtime tests.
+loader smoke, native plugin packaging/install entries and upgrade orchestrator.
+`tests/` preserves the runtime tests.
 
 Manager startup, Controller/CRDs, Helm, installers, role templates and shared
 plugins remain in AgentTeams. The QwenPaw Manager image is still built there.
@@ -61,6 +64,20 @@ make build
 make smoke
 ```
 
+`make prepare` packages the native QwenPaw TeamHarness and WorkerFlow archives
+through the shared `package-plugin` entry into
+`$AT_SOURCE/dist/adapters/qwenpaw`. The same entry packages a generic plugin
+bundle for Core's explicit native release builds, and `install-plugin` verifies
+and installs a packaged archive:
+
+```sh
+make package-plugin PLUGIN_DIR=<bundle dir> OUT_DIR=<output dir>
+make install-plugin PLUGIN_ARCHIVE=<zip> SHA256=<hex> [DRY_RUN=1]
+```
+
+See [the packaging guide](docs/packaging.md) for inputs,
+`native-artifacts.json` and failure semantics.
+
 Unit tests include compatibility checks against the pinned AgentTeams source.
 Shell tests under `tests/integration/` require Docker and MinIO; model tests
 also require model credentials and are separate from unit tests.
@@ -71,8 +88,10 @@ A normal main-branch push does not publish an image.
 
 AgentTeams consumes this repository as a pinned `qwenpaw/` submodule, passing
 its root as the `agentteams` build context and `shared/lib` as `shared`.
-The existing environment variables and persisted `.qwenpaw` workspace contract
-are unchanged.
+Core calls this repository's optional `package-plugin` entry when native
+QwenPaw packaging is requested and collects the artifacts declared in
+`native-artifacts.json`. The existing environment variables and persisted
+`.qwenpaw` workspace contract are unchanged.
 # Runtime-owned plugins
 
 The [Qwen Code bridge](plugins/qwen-code-bridge/README.md) is maintained and
@@ -90,6 +109,19 @@ repaired from the image, and a same-version plugin whose content differs from
 the image is refreshed from the image while keeping the image marker. The
 installed plugin lives under the worker home's `.qwenpaw/plugins/`, which is
 part of the object-storage sync and therefore survives container recreation.
+
+For offline or local upgrades, this repository owns the plugin ZIP install
+entry: `scripts/install-plugin-zip.py` validates a local ZIP (single
+`plugin.json` id/version, optional sha256, traversal/tarball rejection),
+applies the module-to-plugin ID mapping and ZIP naming rules, and installs
+through QwenPaw's own CLI (`qwenpaw plugin install --force`) or upload API
+(`POST /api/plugins/upload?force=true`), with an optional TeamHarness reload.
+It replaces the Controller-side `source: "local"` +
+`AGENTTEAMS_PLUGIN_ARTIFACT_DIR` flow from AgentTeams PR #1879: no Controller
+artifact directory or request field is required, and Core keeps authorization,
+target selection and team-wide orchestration. See
+[the local plugin install guide](docs/local-plugin-install.md); the Make target
+is `make install-local-plugin ARGS="--zip ... --api-base ..."`.
 
 Matrix key maintenance retains its failure counter for the lifetime of each
 client. Five consecutive failures make channel health unhealthy; a successful

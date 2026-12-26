@@ -1,0 +1,47 @@
+{
+  "plugin": "teamharness",
+  "assetDir": "teamharness",
+  "copy": [
+    "plugin.py",
+    "task_trace.py"
+  ],
+  "publicSkills": {
+    "target": "qwenpaw-skills",
+    "sources": [
+      "skills/agent/*",
+      "skills/team/*"
+    ]
+  },
+  "skillAliases": [
+    {
+      "source": "skills/agent/task-diagnosis",
+      "targetDir": "skills/manager"
+    }
+  ],
+  "validate": "scripts/validate-qwenpaw-plugin.rb",
+  "manifest": {
+    "id": "teamharness",
+    "name": "TeamHarness",
+    "type": "general",
+    "description": "AgentTeams TeamHarness runtime plugin for QwenPaw.",
+    "author": "AgentTeams",
+    "entry": {
+      "backend": "plugin.py"
+    },
+    "dependencies": [],
+    "min_version": "2.2.0",
+    "qwenpaw_version": {
+      "min": "2.2.0",
+      "max": "2.3.0"
+    },
+    "meta": {
+      "category": "teamharness",
+      "features": [
+        "team-context",
+        "tool-output-sanitizer",
+        "teamharness-skills",
+        "teamharness-mcp"
+      ]
+    }
+  }
+}
