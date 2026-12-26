@@ -172,6 +172,12 @@ QwenPaw working directory on startup and `runtime.yaml` reapply.
   HTTP routes through the public plugin API.
 - Configure TeamHarness and WorkerFlow MCP servers and allow policies through
   the public MCP and MCP Policy APIs.
+- Forward the AgentTeams runtime env contract to the builtin plugin MCP
+  servers by prefix (`AGENTTEAMS_*`, `TEAMHARNESS_*`, plus the OTEL,
+  `PYTHONPATH` and `QWENPAW_WORKING_DIR` variables), matching the Codex and
+  Pi adapters. Operator switches such as `AGENTTEAMS_KERNEL_TASKFORGE` are
+  read from that environment, so the hand-maintained allowlist must not be
+  reintroduced.
 
 ### 2.3 Public Plugin Hooks
 

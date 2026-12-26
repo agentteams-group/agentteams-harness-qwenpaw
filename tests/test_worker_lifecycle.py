@@ -1107,6 +1107,13 @@ def test_builtin_plugin_mcp_is_reconciled_through_api(
     monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://collector:4318")
     monkeypatch.setenv("PYTHONPATH", "/opt/agentteams/scripts/lib/telemetry")
     monkeypatch.setenv("TEAMHARNESS_COORDINATION_URL", "http://controller:8090/api/v1/coordination")
+    # Operator switches read by the TeamHarness MCP server from its own
+    # process environment: kernel TaskForge mode must reach the server, and
+    # the runtime env contract is forwarded by prefix (AGENTTEAMS_*,
+    # TEAMHARNESS_*) so a new switch cannot be silently dropped.
+    monkeypatch.setenv("AGENTTEAMS_KERNEL_TASKFORGE", "1")
+    monkeypatch.setenv("TEAMHARNESS_PROTOCOL_ENFORCE", "1")
+    monkeypatch.setenv("UNRELATED_SWITCH", "1")
     worker._prepare_env()
     created = {}
     policies = {}
@@ -1162,6 +1169,9 @@ def test_builtin_plugin_mcp_is_reconciled_through_api(
     assert created["teamharness"]["env"]["OTEL_EXPORTER_OTLP_ENDPOINT"] == "http://collector:4318"
     assert created["teamharness"]["env"]["PYTHONPATH"] == "/opt/agentteams/scripts/lib/telemetry"
     assert created["teamharness"]["env"]["TEAMHARNESS_COORDINATION_URL"] == "http://controller:8090/api/v1/coordination"
+    assert created["teamharness"]["env"]["AGENTTEAMS_KERNEL_TASKFORGE"] == "1"
+    assert created["teamharness"]["env"]["TEAMHARNESS_PROTOCOL_ENFORCE"] == "1"
+    assert "UNRELATED_SWITCH" not in created["teamharness"]["env"]
 
 
 @pytest.mark.parametrize("token_source", ["file", "env"])
