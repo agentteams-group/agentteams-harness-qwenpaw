@@ -80,6 +80,8 @@ class MatrixProgress:
                     # The original Matrix event already carries the bounded write input.
                     # Keep the target and result usable even outside the history window.
                     block['arguments'] = {'file_path': block['file_activity']['path']}
+                if block['tool_name'] in ('execute_shell_command', 'write_file', 'edit_file') and hasattr(self.files, 'observe'):
+                    self.files.observe(block, command=block['tool_name'] == 'execute_shell_command')
                 output = data.get('output')
                 output = output.strip() if isinstance(output, str) else ''
                 if block.get('subagents') and data['name'] == 'spawn_subagent':
@@ -128,6 +130,8 @@ class MatrixProgress:
                             block['file_activity'] = activity
                     except Exception:
                         logger.debug('File activity unavailable')
+                if block['tool_name'] in ('execute_shell_command', 'write_file', 'edit_file') and hasattr(self.files, 'observe'):
+                    self.files.observe(block, command=block['tool_name'] == 'execute_shell_command')
                 details = {}
                 if data['name'] == 'spawn_subagent' and isinstance(arguments, dict):
                     batch = arguments.get('batch')

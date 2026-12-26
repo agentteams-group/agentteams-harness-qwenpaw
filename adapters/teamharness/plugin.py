@@ -1064,6 +1064,11 @@ def _bind_public_task_io(ctx: Any, prepared: dict) -> None:
               (context.current_project_dir, output),
               (context.current_project_dirs, (ResolvedProjectDir(output), ResolvedProjectDir(root / "inputs"))),
               (context.current_project_dir_source, "request"))
+    try:
+        from run_file_activity import task_output
+        values += ((task_output, output),)
+    except ImportError:
+        pass
     for variable, value in values:
         ctx.extras.setdefault("task_io_tokens", []).append((variable, variable.set(value)))
 

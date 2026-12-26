@@ -21,6 +21,25 @@ with patch.object(sys, 'path', [str(core / 'shared/lib'), *sys.path]):
 
 
 class FileActivityTest(unittest.TestCase):
+    def test_shell_receipt(self):
+        async def exercise(root):
+            token = metadata.task_output.set(root)
+            try:
+                send = AsyncMock(return_value=SimpleNamespace(event_id='$start'))
+                display = progress.MatrixProgress(send, 'run')
+                def event(**args):
+                    return SimpleNamespace(content=[SimpleNamespace(data=dict(
+                        name='execute_shell_command', call_id='shell', **args))])
+                await display.tool(event(arguments={'command': 'touch other'}), finished=False)
+                (root / 'actual').touch()
+                await display.tool(event(state='success', output='done'), finished=True)
+                block = send.await_args.args[0]['m.new_content']['org.agentteams.run']['blocks'][0]
+                self.assertEqual(block['file_activity']['path'], 'actual')
+            finally:
+                metadata.task_output.reset(token)
+        with tempfile.TemporaryDirectory() as temp:
+            asyncio.run(exercise(Path(temp).resolve()))
+
     def test_write(self):
         async def exercise(root):
             def git(*args):
