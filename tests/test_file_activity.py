@@ -17,6 +17,7 @@ spec = importlib.util.spec_from_file_location('native_progress', harness / 'adap
 progress = importlib.util.module_from_spec(spec)
 with patch.object(sys, 'path', [str(core / 'shared/lib'), *sys.path]):
     spec.loader.exec_module(progress)
+    import run_file_activity as metadata
 
 
 class FileActivityTest(unittest.TestCase):
@@ -28,7 +29,7 @@ class FileActivityTest(unittest.TestCase):
             git('init', '-b', 'feat/login')
             config = SimpleNamespace(context=SimpleNamespace(current_project_dir=SimpleNamespace(get=lambda _: root)))
             with patch.dict(sys.modules, {'qwenpaw.config': config}):
-                self.assertEqual(progress.file_activity('src/new.ts'),
+                self.assertEqual(metadata.file_activity('src/new.ts', progress.project_dir()),
                                  dict(workspace=root.name, branch='feat/login', path='src/new.ts'))
             git('-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '--allow-empty', '-m', 'base')
             path = root / 'src' / 'login.ts'
@@ -42,12 +43,12 @@ class FileActivityTest(unittest.TestCase):
             path.parent.mkdir()
             path.write_text('export const login = true')
             git('switch', '-c', 'other')
-            self.assertEqual(progress.file_activity(str(path))['base_branch'], 'feat/login')
+            self.assertEqual(metadata.file_activity(str(path))['base_branch'], 'feat/login')
             git('switch', '-c', 'explicit', 'feat/login')
             git('branch', '--set-upstream-to=other')
-            self.assertEqual(progress.file_activity(str(path))['base_branch'], 'feat/login')
+            self.assertEqual(metadata.file_activity(str(path))['base_branch'], 'feat/login')
             git('switch', '--detach')
-            self.assertNotIn('base_branch', progress.file_activity(str(path)))
+            self.assertNotIn('base_branch', metadata.file_activity(str(path)))
             await display.tool(event(state='success', output='done'), finished=True)
             await display.tool(event(state='success', output='done'), finished=True)
             start, finish = [call.args[0] for call in send.await_args_list]
@@ -66,23 +67,23 @@ class FileActivityTest(unittest.TestCase):
             asyncio.run(exercise(Path(temp).resolve()))
 
     def test_layout_is_bounded_and_format_independent(self):
-        self.assertEqual(progress.text_layout({'new_text': 'abc\r\n\nx\n'}),
+        self.assertEqual(metadata.text_layout({'new_text': 'abc\r\n\nx\n'}),
                          {'line_count': 3, 'line_widths': [3, 0, 1]})
-        self.assertEqual(progress.text_layout({'content': 'x\n' * 90}),
+        self.assertEqual(metadata.text_layout({'content': 'x\n' * 90}),
                          {'line_count': 90, 'line_widths': [1] * 24})
-        self.assertEqual(progress.text_layout({'other': 'secret'}), {})
+        self.assertEqual(metadata.text_layout({'other': 'secret'}), {})
 
     def test_history_lookup_cached_per_run_and_branch(self):
-        with patch.object(progress, 'branch_source', return_value='main') as lookup:
+        with patch.object(metadata, 'branch_source', return_value='main') as lookup:
             display = progress.MatrixProgress(None, 'run')
             for _ in range(20):
-                self.assertEqual(display.source_for(Path('/repo'), 'feat/a'), 'main')
-            display.source_for(Path('/repo'), 'feat/b')
-            display.source_for(Path('/other'), 'feat/a')
-            progress.MatrixProgress(None, 'next').source_for(Path('/repo'), 'feat/a')
+                self.assertEqual(display.files.source_for(Path('/repo'), 'feat/a'), 'main')
+            display.files.source_for(Path('/repo'), 'feat/b')
+            display.files.source_for(Path('/other'), 'feat/a')
+            progress.MatrixProgress(None, 'next').files.source_for(Path('/repo'), 'feat/a')
             self.assertEqual(lookup.call_count, 4)
 
     def test_no_host_path(self):
-        self.assertIsNone(progress.file_activity('../escape'))
-        with patch.object(progress.subprocess, 'run', side_effect=OSError):
-            self.assertEqual(progress.file_activity('/tmp/file.txt'), {'path': 'file.txt'})
+        self.assertIsNone(metadata.file_activity('../escape'))
+        with patch.object(metadata.subprocess, 'run', side_effect=OSError):
+            self.assertEqual(metadata.file_activity('/tmp/file.txt'), {'path': 'file.txt'})

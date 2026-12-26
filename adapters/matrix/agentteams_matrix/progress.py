@@ -2,125 +2,31 @@
 import asyncio
 import json
 import logging
-import os
-from functools import lru_cache
-from itertools import islice
-from pathlib import Path
 import re
-import subprocess
 import time
 
 
 from run_progress import progress_text, progress_value as bounded
+try:
+    from run_file_activity import FileActivity
+except ImportError:  # Older Core build contexts
+    FileActivity = None
+
 logger = logging.getLogger(__name__)
 
 
-def branch_source(root, branch):
-    """Read local creation evidence only. An upstream can change independently."""
-    deadline = time.monotonic() + 0.4
-
-    def git(*args):
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            return []
-        try:
-            result = subprocess.run(['git', '-C', str(root), *args], capture_output=True,
-                                    text=True, timeout=remaining, check=False, env={**os.environ, 'LC_ALL': 'C'})
-        except subprocess.TimeoutExpired:
-            return []
-        return result.stdout.splitlines() if not result.returncode else []
-
-    history = git('reflog', 'show', '-n', '256', '--format=%H %gd %gs', '--date=unix', 'refs/heads/' + branch)
-    if not history:
-        return None
-    commit, _, rest = history[-1].partition(' ')
-    ref, _, message = rest.partition(' ')
-    if not message.startswith('branch: Created from '):
-        return None
-    source = message.removeprefix('branch: Created from ')
-    if source == 'HEAD':
-        stamp = ref.rsplit('@', 1)[-1]
-        suffix = ' to ' + branch
-        prefix = f'{commit} HEAD@{stamp} checkout: moving from '
-        origins = [row[len(prefix):-len(suffix)] for row in
-                   git('reflog', 'show', '-n', '256', '--format=%H %gd %gs', '--date=unix', 'HEAD')
-                   if row.startswith(prefix) and row.endswith(suffix)]
-        if len(origins) != 1:
-            return None
-        source = origins[0]
-    if source == branch or re.fullmatch('[0-9a-f]{7,64}', source):
-        return None
-    refs = git('rev-parse', '--symbolic-full-name', '--verify', '--end-of-options', source)
-    if len(refs) == 1 and refs[0].startswith(('refs/heads/', 'refs/remotes/')):
-        return refs[0].removeprefix('refs/heads/').removeprefix('refs/remotes/')
-    return None
-
-
-def file_activity(raw, source_for=branch_source):
-    """Use only the native project context. The Matrix process cwd may be unrelated."""
-    if not isinstance(raw, str) or not raw or len(raw) > 4096:
-        return None
-    path = Path(raw)
-    if not path.name or '..' in path.parts or re.search(r'[\x00-\x1f]', raw):
-        return None
+def project_dir():
     try:
         from qwenpaw.config import context
-        project = context.current_project_dir.get(None)
+        return context.current_project_dir.get(None)
     except (ImportError, AttributeError):
-        project = None
-    info = {'path': path.name}
-    if project and Path(project).is_absolute():
-        root = Path(project)
-        path = root / path
-        if path.is_relative_to(root):
-            info.update(path=str(path.relative_to(root)), workspace=root.name)
-    if not path.is_absolute():
-        return bounded({'path': str(path)})
-    directory = path.parent
-    while directory != directory.parent and not directory.is_dir():
-        directory = directory.parent
-    try:
-        result = subprocess.run(
-            ['git', '-C', str(directory), 'rev-parse', '--show-toplevel', '--abbrev-ref', 'HEAD'],
-            capture_output=True, text=True, timeout=0.4, check=False)
-        lines = result.stdout.splitlines()
-        if lines and Path(lines[0]).is_absolute():
-            root = Path(lines[0])
-            relative = path.relative_to(root)
-            info.update(path=str(relative), workspace=root.name)
-            if not result.returncode and len(lines) == 2:
-                info['branch'] = lines[1] if lines[1] != 'HEAD' else 'detached HEAD'
-                if lines[1] != 'HEAD':
-                    source = source_for(root, lines[1])
-                    if source:
-                        info['base_branch'] = source
-            elif result.returncode:
-                branch = subprocess.run(['git', '-C', str(directory), 'symbolic-ref', '--short', 'HEAD'],
-                                        capture_output=True, text=True, timeout=0.4, check=False)
-                if not branch.returncode:
-                    info['branch'] = branch.stdout.strip()
-    except (OSError, ValueError, subprocess.TimeoutExpired):
-        pass
-    return bounded(info)
-
-
-def text_layout(arguments):
-    """Describe a bounded prefix of a text write without publishing its contents."""
-    for name in ('content', 'new_text', 'new_string', 'new_str', 'text'):
-        value = arguments.get(name)
-        if isinstance(value, str) and value:
-            lines = value.count('\n') + int(not value.endswith('\n'))
-            widths = [min(120, len(match[0].rstrip('\r')))
-                      for match in islice(re.finditer(r'(?m)^[^\n]*', value), min(24, lines))]
-            return {'line_count': lines, 'line_widths': widths}
-    return {}
+        return None
 
 
 class MatrixProgress:
     def __init__(self, send, run_id):
         self.send, self.run_id, self.calls = send, run_id, {}
-        # Recheck HEAD for each write, but resolve creation history once per checkout per run.
-        self.source_for = lru_cache(maxsize=32)(branch_source)
+        self.files = FileActivity() if FileActivity else None
         self.child_count = 0
         self.pending_children = {}
         self.closed = False
@@ -213,13 +119,12 @@ class MatrixProgress:
                 block = {'type': 'tool_call', 'tool_call_id': identity, 'tool_name': data['name'],
                          'arguments': bounded(arguments), 'status': 'running',
                          'started_at': int(time.time() * 1000)}
-                if data['name'] in ('edit_file', 'write_file') and isinstance(arguments, dict):
+                if self.files and data['name'] in ('edit_file', 'write_file') and isinstance(arguments, dict):
                     try:
-                        activity = await asyncio.to_thread(file_activity, arguments.get('file_path') or arguments.get('path'),
-                                                           self.source_for)
+                        activity = await asyncio.to_thread(
+                            self.files.snapshot, arguments.get('file_path') or arguments.get('path'), project_dir(),
+                            arguments if block['arguments'].get('truncated') else None)
                         if activity:
-                            if block['arguments'].get('truncated'):
-                                activity.update(text_layout(arguments))
                             block['file_activity'] = activity
                     except Exception:
                         logger.debug('File activity unavailable')
