@@ -7,12 +7,26 @@ import time
 
 
 from run_progress import progress_text, progress_value as bounded
+try:
+    from run_file_activity import FileActivity
+except ImportError:  # Older Core build contexts
+    FileActivity = None
+
 logger = logging.getLogger(__name__)
+
+
+def project_dir():
+    try:
+        from qwenpaw.config import context
+        return context.current_project_dir.get(None)
+    except (ImportError, AttributeError):
+        return None
 
 
 class MatrixProgress:
     def __init__(self, send, run_id):
         self.send, self.run_id, self.calls = send, run_id, {}
+        self.files = FileActivity() if FileActivity else None
         self.child_count = 0
         self.pending_children = {}
         self.closed = False
@@ -43,7 +57,8 @@ class MatrixProgress:
         if segment:
             content['org.agentteams.run']['supplement_event_id'] = segment
         if previous:
-            content = {**content, 'm.new_content': content,
+            content = {'msgtype': 'm.notice', 'body': content['body'], 'org.agentteams.progress_only': True,
+                       'm.mentions': {'user_ids': []}, 'm.new_content': content,
                        'm.relates_to': {'rel_type': 'm.replace', 'event_id': previous}}
         response = await self.send(content)
         return getattr(response, 'event_id', None)
@@ -56,11 +71,17 @@ class MatrixProgress:
             identity = data['call_id']
             previous = self.calls.get(identity)
             if finished:
-                if not previous:
+                if not previous or previous['block']['status'] != 'running':
                     continue
                 block = {**previous['block'], 'result': bounded(data.get('output')),
                          'status': 'succeeded' if data.get('state') == 'success' else 'failed',
                          'finished_at': int(time.time() * 1000)}
+                if previous['event_id'] and block.get('file_activity'):
+                    # The original Matrix event already carries the bounded write input.
+                    # Keep the target and result usable even outside the history window.
+                    block['arguments'] = {'file_path': block['file_activity']['path']}
+                if block['tool_name'] in ('execute_shell_command', 'write_file', 'edit_file') and hasattr(self.files, 'observe'):
+                    self.files.observe(block, command=block['tool_name'] == 'execute_shell_command')
                 output = data.get('output')
                 output = output.strip() if isinstance(output, str) else ''
                 if block.get('subagents') and data['name'] == 'spawn_subagent':
@@ -88,8 +109,8 @@ class MatrixProgress:
                         state = 'completed' if output.startswith(prefix + 'completed.') else 'failed'
                         block['subagents'] = [{**block['subagents'][0], 'status': state}]
                         self.pending_children[task_id] = block['subagents'][0]
-                previous['block'] = block
                 await self.publish(block, previous['event_id'], segment=previous['segment'])
+                previous['block'] = block
             elif not previous:
                 arguments = data.get('arguments', {})
                 if isinstance(arguments, str):
@@ -100,6 +121,17 @@ class MatrixProgress:
                 block = {'type': 'tool_call', 'tool_call_id': identity, 'tool_name': data['name'],
                          'arguments': bounded(arguments), 'status': 'running',
                          'started_at': int(time.time() * 1000)}
+                if self.files and data['name'] in ('edit_file', 'write_file') and isinstance(arguments, dict):
+                    try:
+                        activity = await asyncio.to_thread(
+                            self.files.snapshot, arguments.get('file_path') or arguments.get('path'), project_dir(),
+                            arguments if block['arguments'].get('truncated') else None)
+                        if activity:
+                            block['file_activity'] = activity
+                    except Exception:
+                        logger.debug('File activity unavailable')
+                if block['tool_name'] in ('execute_shell_command', 'write_file', 'edit_file') and hasattr(self.files, 'observe'):
+                    self.files.observe(block, command=block['tool_name'] == 'execute_shell_command')
                 details = {}
                 if data['name'] == 'spawn_subagent' and isinstance(arguments, dict):
                     batch = arguments.get('batch')
