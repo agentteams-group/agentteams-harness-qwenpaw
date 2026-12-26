@@ -149,18 +149,34 @@ QwenPaw DingTalk channel.
 
 ## 2. Plugin Adapter
 
-In the pinned AgentTeams source, the default plugin adapters live under `plugins/teamharness/adapters/qwenpaw/`,
-`plugins/workerflow/adapters/qwenpaw/`, and
-`plugins/agentteams-matrix-channel/`. They are installed into an image-local
+The QwenPaw-native plugin adapters for TeamHarness and WorkerFlow live in this
+Harness under `adapters/teamharness/` and `adapters/workerflow/`. The Matrix
+channel adapter lives under `adapters/matrix/` and combines the shared Core
+assets from AgentTeams. Native adapters are installed into an image-local
 QwenPaw working directory during Docker build, then prepared in the runtime
 QwenPaw working directory on startup and `runtime.yaml` reapply.
 
+AgentTeams Core packages each plugin's runtime-neutral bundle (`plugin.yaml`,
+`prompts/`, `skills/`, `mcp/`). Native packaging and ZIP
+extraction/installation are owned by this Harness so Core does not need to know
+adapter paths, ZIP layout or QwenPaw CLI flags. See
+[the packaging guide](packaging.md) for the full contract.
+
 ### 2.1 Plugin Package
 
-- Package TeamHarness prompts, skills, MCP assets, and WorkerFlow assets into
-  QwenPaw plugins.
-- Install the packages through `qwenpaw plugin install --force` during Docker
-  image build.
+- Build TeamHarness and WorkerFlow bundles from the generic plugin directory
+  with `make package-plugin PLUGIN_DIR=<bundle> OUT_DIR=<dir>`. The Harness
+  resolves `adapters/<metadata.name>`, validates the generated package and
+  writes `<name>-qwenpaw-<version>.zip`, `<name>-qwenpaw.zip` and
+  `native-artifacts.json`.
+- The image build (`make prepare`) and Core's explicit native packaging call
+  the same entry into `dist/adapters/qwenpaw`.
+- Install a verified archive with
+  `make install-plugin PLUGIN_ARCHIVE=<zip> SHA256=<hex>` (add `DRY_RUN=1` to
+  print the plan only). The script rejects checksum mismatches and local
+  tarballs, safely unpacks nested or root `plugin.json` ZIPs, and runs
+  `qwenpaw plugin install --force <dir>` during Docker image build or local
+  install.
 - Keep the QwenPaw plugin ids as `teamharness`, `workerflow`, and
   `agentteams-matrix-channel`.
 - Require QwenPaw `>=2.2.0,<2.3.0` for all three plugins.
