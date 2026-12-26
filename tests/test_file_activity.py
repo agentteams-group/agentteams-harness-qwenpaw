@@ -1,0 +1,59 @@
+"""Exercise native Matrix progress against a real checkout without a Matrix server."""
+import asyncio
+import importlib.util
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import AsyncMock, patch
+import os
+
+harness = Path(__file__).resolve().parents[1]
+default_core = harness.parent if (harness.parent / 'shared/lib/run_progress.py').exists() else harness / '.deps/AgentTeams'
+core = Path(os.getenv('AGENTTEAMS_CORE_SOURCE', default_core))
+spec = importlib.util.spec_from_file_location('native_progress', harness / 'adapters/matrix/agentteams_matrix/progress.py')
+progress = importlib.util.module_from_spec(spec)
+with patch.object(sys, 'path', [str(core / 'shared/lib'), *sys.path]):
+    spec.loader.exec_module(progress)
+
+
+class FileActivityTest(unittest.TestCase):
+    def test_write(self):
+        async def exercise(root):
+            def git(*args):
+                subprocess.run(['git', '-C', str(root), *args], check=True, capture_output=True)
+
+            git('init', '-b', 'feat/login')
+            config = SimpleNamespace(context=SimpleNamespace(current_project_dir=SimpleNamespace(get=lambda _: root)))
+            with patch.dict(sys.modules, {'qwenpaw.config': config}):
+                self.assertEqual(progress.file_activity('src/new.ts'),
+                                 dict(workspace=root.name, branch='feat/login', path='src/new.ts'))
+            git('-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '--allow-empty', '-m', 'base')
+            path = root / 'src' / 'login.ts'
+            send = AsyncMock(return_value=SimpleNamespace(event_id='$start'))
+            display = progress.MatrixProgress(send, 'run')
+
+            def event(**args):
+                return SimpleNamespace(content=[SimpleNamespace(data=dict(name='write_file', call_id='a', **args))])
+
+            await display.tool(event(arguments={'file_path': str(path), 'content': 'x' * 6000}), finished=False)
+            path.parent.mkdir()
+            path.write_text('export const login = true')
+            git('switch', '-c', 'other')
+            await display.tool(event(state='success', output='done'), finished=True)
+            start, finish = [call.args[0] for call in send.await_args_list]
+            self.assertEqual(finish['m.relates_to']['event_id'], '$start')
+            for payload, status in [(start, 'running'), (finish['m.new_content'], 'succeeded')]:
+                block = payload['org.agentteams.run']['blocks'][0]
+                self.assertEqual(block['status'], status)
+                self.assertEqual(block['file_activity'], dict(workspace=root.name, branch='feat/login', path='src/login.ts'))
+
+        with tempfile.TemporaryDirectory() as temp:
+            asyncio.run(exercise(Path(temp).resolve()))
+
+    def test_no_host_path(self):
+        self.assertIsNone(progress.file_activity('../escape'))
+        with patch.object(progress.subprocess, 'run', side_effect=OSError):
+            self.assertEqual(progress.file_activity('/tmp/file.txt'), {'path': 'file.txt'})

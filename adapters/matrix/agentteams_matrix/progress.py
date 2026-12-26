@@ -2,12 +2,58 @@
 import asyncio
 import json
 import logging
+from pathlib import Path
 import re
+import subprocess
 import time
 
 
 from run_progress import progress_text, progress_value as bounded
 logger = logging.getLogger(__name__)
+
+
+def file_activity(raw):
+    """Use only the native project context. The Matrix process cwd may be unrelated."""
+    if not isinstance(raw, str) or not raw or len(raw) > 4096:
+        return None
+    path = Path(raw)
+    if not path.name or '..' in path.parts or re.search(r'[\x00-\x1f]', raw):
+        return None
+    try:
+        from qwenpaw.config import context
+        project = context.current_project_dir.get(None)
+    except (ImportError, AttributeError):
+        project = None
+    info = {'path': path.name}
+    if project and Path(project).is_absolute():
+        root = Path(project)
+        path = root / path
+        if path.is_relative_to(root):
+            info.update(path=str(path.relative_to(root)), workspace=root.name)
+    if not path.is_absolute():
+        return bounded({'path': str(path)})
+    directory = path.parent
+    while directory != directory.parent and not directory.is_dir():
+        directory = directory.parent
+    try:
+        result = subprocess.run(
+            ['git', '-C', str(directory), 'rev-parse', '--show-toplevel', '--abbrev-ref', 'HEAD'],
+            capture_output=True, text=True, timeout=0.4, check=False)
+        lines = result.stdout.splitlines()
+        if lines and Path(lines[0]).is_absolute():
+            root = Path(lines[0])
+            relative = path.relative_to(root)
+            info.update(path=str(relative), workspace=root.name)
+            if not result.returncode and len(lines) == 2:
+                info['branch'] = lines[1] if lines[1] != 'HEAD' else 'detached HEAD'
+            elif result.returncode:
+                branch = subprocess.run(['git', '-C', str(directory), 'symbolic-ref', '--short', 'HEAD'],
+                                        capture_output=True, text=True, timeout=0.4, check=False)
+                if not branch.returncode:
+                    info['branch'] = branch.stdout.strip()
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        pass
+    return bounded(info)
 
 
 class MatrixProgress:
@@ -100,6 +146,13 @@ class MatrixProgress:
                 block = {'type': 'tool_call', 'tool_call_id': identity, 'tool_name': data['name'],
                          'arguments': bounded(arguments), 'status': 'running',
                          'started_at': int(time.time() * 1000)}
+                if data['name'] in ('edit_file', 'write_file') and isinstance(arguments, dict):
+                    try:
+                        activity = await asyncio.to_thread(file_activity, arguments.get('file_path'))
+                        if activity:
+                            block['file_activity'] = activity
+                    except Exception:
+                        logger.debug('File activity unavailable')
                 details = {}
                 if data['name'] == 'spawn_subagent' and isinstance(arguments, dict):
                     batch = arguments.get('batch')
