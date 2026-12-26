@@ -273,7 +273,7 @@ def test_verified_refresh_skips_queued_duplicates_without_skipping_new_inputs(mo
 
 @pytest.mark.parametrize("explicit", [False, True])
 @pytest.mark.parametrize("display_name", [None, "different-name", "团队展示名"])
-def test_leader_intake_uses_only_own_team_admin_without_global_human_registry(monkeypatch, tmp_path, explicit, display_name):
+def test_leader_intake_limits_sources_to_team_and_scoped_humans(monkeypatch, tmp_path, explicit, display_name):
     spec = importlib.util.spec_from_file_location("leader_intake_plugin", SOURCE)
     plugin = importlib.util.module_from_spec(spec); spec.loader.exec_module(plugin)
     monkeypatch.setenv("AGENTTEAMS_AGENT_ROLE", "team_leader")
@@ -289,8 +289,18 @@ def test_leader_intake_uses_only_own_team_admin_without_global_human_registry(mo
     reads = []
     def read(route):
         reads.append(route)
-        assert route == "teams/own-team", "A Leader cannot read the global Human registry"
-        return {"name": "own-team", "admin": admin}
+        if route == "humans":
+            # The Controller scopes this read for Leaders to L1 humans and
+            # humans whose accessibleTeams covers their own Team. A peer
+            # from another Team must not become authority merely by being
+            # listed in the registry.
+            return {"humans": [
+                {"name": "human", "matrixUserID": expected, "permissionLevel": 2,
+                 "accessibleTeams": ["own-team"]},
+                {"name": "peer", "matrixUserID": "@peer:test", "permissionLevel": 2,
+                 "accessibleTeams": ["other-team"]}]}
+        assert route == "teams/own-team"
+        return {"name": "own-team", "teamName": display_name or "own-team", "admin": admin}
     monkeypatch.setattr(plugin, "_controller_json", read)
     monkeypatch.setattr(plugin, "_prepare_delivery_context", AsyncMock())
     monkeypatch.setattr(plugin, "_prepare_manager_roster", AsyncMock())
@@ -323,4 +333,4 @@ def test_leader_intake_uses_only_own_team_admin_without_global_human_registry(mo
                                   ('native_actor_token', plugin._native_actor)]:
                 if key in ctx.extras: variable.reset(ctx.extras.pop(key))
     asyncio.run(run())
-    assert reads == ['teams/own-team']
+    assert reads == ['teams/own-team', 'humans']

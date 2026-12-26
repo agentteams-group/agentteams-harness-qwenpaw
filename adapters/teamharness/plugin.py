@@ -970,6 +970,108 @@ def _leader_team_resource_name() -> str:
     return resource_name
 
 
+_leader_registry_warned: set[str] = set()
+
+
+def _warn_leader_registry_unavailable(team: Any, error: BaseException) -> None:
+    team_name = team.get("name") if isinstance(team, dict) else ""
+    key = str(team_name) + ":" + type(error).__name__
+    if key in _leader_registry_warned:
+        return
+    _leader_registry_warned.add(key)
+    logging.getLogger(__name__).warning(
+        "teamharness: scoped Human registry unavailable for Leader DM admission on %s; "
+        "falling back to the Team admin and humanMembers only: %s", team_name or "Leader Team", error)
+
+
+def _human_matrix_id(entry: Any, own_id: str) -> str:
+    """Resolve a Human or Team member entry to its Matrix user id.
+
+    The Controller projects ``matrixUserID`` on humans and ``matrixUserId``
+    on Team admin/humanMembers. Older payloads may only carry a name, so
+    derive the id from the Leader's own homeserver domain.
+    """
+    if not isinstance(entry, dict):
+        return ""
+    user_id = entry.get("matrixUserID") or entry.get("matrixUserId")
+    if isinstance(user_id, str) and user_id:
+        return user_id
+    name = entry.get("name")
+    if isinstance(name, str) and name and own_id.startswith("@") and ":" in own_id:
+        return "@" + name + ":" + own_id.split(":", 1)[1]
+    return ""
+
+
+def _leader_team_names(team: Any) -> set[str]:
+    names: set[str] = set()
+    if isinstance(team, dict):
+        for key in ("name", "teamName"):
+            value = team.get(key)
+            if isinstance(value, str) and value:
+                names.add(value)
+    return names
+
+
+def _leader_roster_human_ids(team: Any, own_id: str) -> set[str]:
+    """Matrix ids declared on the Leader's Team itself: admin + humanMembers."""
+    human_ids: set[str] = set()
+    if not isinstance(team, dict):
+        return human_ids
+    admin_id = _human_matrix_id(team.get("admin"), own_id)
+    if admin_id:
+        human_ids.add(admin_id)
+    for member in team.get("humanMembers") or []:
+        member_id = _human_matrix_id(member, own_id)
+        if member_id:
+            human_ids.add(member_id)
+    return human_ids
+
+
+def _scoped_registry_human_ids(team: Any, own_id: str, humans: Any) -> set[str]:
+    """Registry humans a Leader may admit: L1, or scoped to this Team.
+
+    A Human is in scope when it is a deployment admin (permissionLevel == 1)
+    or when its accessibleTeams names this Team by resource name or display
+    name (Team.spec.teamName).
+    """
+    if not isinstance(humans, list):
+        return set()
+    team_names = _leader_team_names(team)
+    human_ids: set[str] = set()
+    for human in humans:
+        if not isinstance(human, dict):
+            continue
+        accessible = human.get("accessibleTeams")
+        in_team = isinstance(accessible, list) and any(
+            isinstance(entry, str) and entry in team_names for entry in accessible)
+        if human.get("permissionLevel") != 1 and not in_team:
+            continue
+        human_id = _human_matrix_id(human, own_id)
+        if human_id:
+            human_ids.add(human_id)
+    return human_ids
+
+
+def _leader_dm_human_ids(team: Any, own_id: str) -> set[str]:
+    """Admit a Leader DM from the Team's admin/members or the scoped registry.
+
+    The Controller scopes GET /humans for Team Leaders to L1 humans and
+    humans whose accessibleTeams covers the Leader's own Team. That read is
+    best-effort: a forbidden/absent registry (for example an older
+    Controller's 403), timeout or malformed payload keeps the Team-declared
+    admin and humanMembers, so the existing DM path keeps working.
+    """
+    human_ids = _leader_roster_human_ids(team, own_id)
+    try:
+        registry = _controller_json("humans")
+    except (OSError, ValueError, KeyError) as error:
+        _warn_leader_registry_unavailable(team, error)
+        return human_ids
+    if not isinstance(registry, dict):
+        return human_ids
+    return human_ids | _scoped_registry_human_ids(team, own_id, registry.get("humans"))
+
+
 async def _prepare_manager_roster(ctx: Any) -> None:
     if not os.getenv("AGENTTEAMS_CONTROLLER_URL"):
         return
@@ -1361,11 +1463,12 @@ async def _manager_report_context(ctx: Any) -> bool:
     try:
         if os.getenv("AGENTTEAMS_AGENT_ROLE") in {"leader", "team_leader"}:
             team = await asyncio.to_thread(_controller_json, "teams/" + urllib.parse.quote(_leader_team_resource_name(), safe=""))
-            admin = team.get("admin") or {}
-            admin_id = admin.get("matrixUserID") or admin.get("matrixUserId")
-            if not admin_id and admin.get("name") and own_id.startswith("@") and ":" in own_id:
-                admin_id = "@" + admin["name"] + ":" + own_id.split(":", 1)[1]
-            human_ids = {admin_id} if admin_id else set()
+            # Leaders admit the Team admin/humanMembers plus the
+            # Controller-scoped Human registry (L1 humans and humans whose
+            # accessibleTeams covers this Team). A registry failure falls
+            # back to the Team roster inside the helper, so an older
+            # Controller's 403 never aborts the Leader DM turn.
+            human_ids = await asyncio.to_thread(_leader_dm_human_ids, team, own_id)
         else:
             humans = await asyncio.to_thread(_controller_json, "humans")
             human_ids = {str(h.get("matrixUserID") or h.get("matrixUserId") or "") for h in humans.get("humans", [])}

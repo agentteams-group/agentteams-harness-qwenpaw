@@ -1226,42 +1226,33 @@ class Worker:
                 "transport": "stdio",
                 "command": sys.executable,
                 "args": [str(asset_dir / "mcp" / "server.py")],
+                # Pass the AgentTeams runtime env contract through by prefix
+                # instead of maintaining a hand-kept allowlist. The MCP server
+                # reads operator switches and runtime identity from its own
+                # environment; an allowlist silently drops any variable not
+                # listed here. This also guarantees that the credential store
+                # re-created on cold start carries every runtime-provided
+                # AGENTTEAMS_*/TEAMHARNESS_* secret again.
                 "env": {
-                    name: value
-                    for name in (
-                        "TEAMHARNESS_RUNTIME_CONFIG",
-                        "TEAMHARNESS_COORDINATION_URL",
-                        "TEAMHARNESS_SHARED_DIR",
-                        "AGENTTEAMS_MATRIX_URL",
-                        "AGENTTEAMS_WORKER_MATRIX_TOKEN",
-                        "AGENTTEAMS_MANAGER_MATRIX_TOKEN",
-                        "AGENTTEAMS_MATRIX_USER_ID",
-                        "AGENTTEAMS_WORKER_ROLE",
-                        "AGENTTEAMS_AGENT_ROLE",
-                        "AGENTTEAMS_WORKER_NAME",
-                        "AGENTTEAMS_CONTROLLER_URL",
-                        "AGENTTEAMS_PROCESS_ID",
-                        "AGENTTEAMS_AUTH_TOKEN",
-                        "AGENTTEAMS_AUTH_TOKEN_FILE",
-                        "AGENTTEAMS_OTEL_ENABLED",
-                        "AGENTTEAMS_OTEL_RUNTIME",
-                        "AGENTTEAMS_OTEL_CAPTURE_CONTENT",
-                        "AGENTTEAMS_OTEL_CONFIG_REVISION",
-                        "OTEL_EXPORTER_OTLP_ENDPOINT",
-                        "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
-                        "OTEL_EXPORTER_OTLP_PROTOCOL",
-                        "OTEL_EXPORTER_OTLP_HEADERS",
-                        "OTEL_EXPORTER_OTLP_TRACES_HEADERS",
-                        "PYTHONPATH",
-                        "AGENTTEAMS_STORAGE_PREFIX",
-                        "AGENTTEAMS_SHARED_STORAGE_PREFIX",
-                        "AGENTTEAMS_FS_BUCKET",
-                        "AGENTTEAMS_FS_ENDPOINT",
-                        "AGENTTEAMS_FS_ACCESS_KEY",
-                        "AGENTTEAMS_FS_SECRET_KEY",
-                        "QWENPAW_WORKING_DIR",
-                    )
-                    if (value := os.getenv(name, "").strip())
+                    **{
+                        name: value
+                        for name, value in os.environ.items()
+                        if name.startswith(("AGENTTEAMS_", "TEAMHARNESS_"))
+                        and value.strip()
+                    },
+                    **{
+                        name: value
+                        for name in (
+                            "OTEL_EXPORTER_OTLP_ENDPOINT",
+                            "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+                            "OTEL_EXPORTER_OTLP_PROTOCOL",
+                            "OTEL_EXPORTER_OTLP_HEADERS",
+                            "OTEL_EXPORTER_OTLP_TRACES_HEADERS",
+                            "PYTHONPATH",
+                            "QWENPAW_WORKING_DIR",
+                        )
+                        if (value := os.getenv(name, "").strip())
+                    },
                 },
                 "cwd": str(asset_dir),
             }

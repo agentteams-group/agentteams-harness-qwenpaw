@@ -9,6 +9,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -34,6 +35,146 @@ SYNC_STATE_VERSION = 1
 SQLITE_SIDECARS = ("-wal", "-shm", "-journal")
 # The image wrapper executes mc.bin, whose default config directory is .mc.bin.
 _MC_CONFIG_DIRS = (".mc", ".mc.bin")
+
+# Worker-home paths left out of object storage. These are runtime-only state
+# that is regenerated on every start: the Matrix login/sync cursor, the mc
+# storage alias, and the legacy top-level ``credentials/`` directory.
+#
+# QwenPaw's model configuration must survive container recreation, so it is
+# persisted: ``.qwenpaw.secret/**`` carries the master key plus the
+# (encrypted) provider records and active-model marker that define
+# custom/builtin providers, and the per-workspace ``credentials.yaml``
+# carries MCP credentials encrypted with the same key. Both are synced so a
+# re-created container keeps its model/provider selection instead of losing
+# it; only ciphertext reaches the access-controlled bucket.
+_LOCAL_ONLY_PREFIXES = ("credentials", ".mc", ".mc.bin")
+_LOCAL_ONLY_FILES = (
+    ".qwenpaw/matrix_auth_state.json",
+    ".qwenpaw/matrix_sync_token",
+)
+_LOCAL_ONLY_MIRROR_PATTERNS = (
+    ".qwenpaw/matrix_auth_state.json",
+    ".qwenpaw/matrix_sync_token",
+)
+# QwenPaw's native channel/agent config JSON embeds channel credentials. The
+# non-secret settings are still worth keeping in storage, so these files stay
+# in sync while every credential field is blanked before the bytes are
+# uploaded. Only credential-bearing names are redacted: display/scaffolding
+# fields such as ``card_template_key`` do not match.
+_SECRET_JSON_FIELD_NAMES = frozenset({
+    "token",
+    "secret",
+    "password",
+    "passwd",
+    "api_key",
+    "apikey",
+    "access_key",
+    "secret_key",
+    "private_key",
+    "encrypt_key",
+    "auth_key",
+    "gateway_key",
+    "authorization",
+})
+_SECRET_JSON_FIELD_SUFFIXES = (
+    "_token",
+    "_secret",
+    "_password",
+    "_passwd",
+    "_api_key",
+    "_apikey",
+    "_access_key",
+    "_secret_key",
+    "_private_key",
+    "_encrypt_key",
+    "_auth_key",
+    "_gateway_key",
+)
+# Model/provider configuration must survive a recreate, so credential-named
+# fields inside these containers are never blanked, even when literal. The
+# managed provider secrets themselves live in ``.qwenpaw.secret/providers``
+# (synced raw/encrypted); these containers cover the model slots, routing and
+# embedding/reranker keys that QwenPaw keeps in config.json / agent.json.
+_MODEL_CONFIG_CONTAINERS = frozenset({
+    "embedding_model_config",
+    "reranker_config",
+    "llm_routing",
+    "model_providers",
+    "active_model",
+    "fallback_models",
+    "subagent_model",
+})
+# Values that only *reference* an environment variable do not carry a
+# credential themselves (for example ``Bearer ${ANYSEARCH_API_KEY}``); keep
+# them so a restored MCP card still resolves its secret from the environment.
+_SECRET_ENV_TEMPLATE_RE = re.compile(
+    r"^\s*(?:(?:Bearer|Basic)\s+)?"
+    r"\$\{[A-Za-z_][A-Za-z0-9_]*(?::-[^}]*)?\}\s*$"
+)
+_SECRET_ENV_REF_RE = re.compile(r"^\s*env:[A-Za-z_][A-Za-z0-9_]*\s*$")
+
+
+def _is_local_only_path(rel: Path) -> bool:
+    """Return True for runtime-only worker-home paths kept off S3."""
+    rel_path = rel.as_posix()
+    for prefix in _LOCAL_ONLY_PREFIXES:
+        if rel_path == prefix or rel_path.startswith(f"{prefix}/"):
+            return True
+    return rel_path in _LOCAL_ONLY_FILES
+
+
+def _is_secret_json_path(rel: Path) -> bool:
+    """Return True for QwenPaw config JSON that can embed credentials."""
+    if rel.as_posix() == ".qwenpaw/config.json":
+        return True
+    return (
+        bool(rel.parts)
+        and rel.parts[0] == ".qwenpaw"
+        and rel.name == "agent.json"
+    )
+
+
+def _is_secret_json_field(key: str) -> bool:
+    name = key.strip().lower()
+    return name in _SECRET_JSON_FIELD_NAMES or name.endswith(
+        _SECRET_JSON_FIELD_SUFFIXES
+    )
+
+
+def _is_secret_reference(value: str) -> bool:
+    return bool(
+        _SECRET_ENV_TEMPLATE_RE.match(value)
+        or _SECRET_ENV_REF_RE.match(value)
+    )
+
+
+def _redact_secret_json_value(value: object, preserve: bool = False) -> None:
+    if isinstance(value, dict):
+        for key in list(value):
+            child_preserve = preserve or str(key) in _MODEL_CONFIG_CONTAINERS
+            if _is_secret_json_field(str(key)) and not child_preserve:
+                if not (
+                    isinstance(value[key], str)
+                    and _is_secret_reference(value[key])
+                ):
+                    value[key] = ""
+            else:
+                _redact_secret_json_value(value[key], child_preserve)
+    elif isinstance(value, list):
+        for item in value:
+            _redact_secret_json_value(item, preserve)
+
+
+def _redact_secret_json_bytes(data: bytes) -> bytes:
+    """Blank credential fields in a QwenPaw config/agent JSON document."""
+    try:
+        value = json.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise ValueError("secret-bearing JSON config is unreadable") from exc
+    if not isinstance(value, (dict, list)):
+        raise ValueError("secret-bearing JSON config must be an object")
+    _redact_secret_json_value(value)
+    return (json.dumps(value, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
 
 
 def _native_database(path: Path) -> bool:
@@ -166,6 +307,17 @@ class FileSync:
         self._push_lock = threading.Lock()
         self._failed_pushes: set[Path] = set()
 
+    def _secret_json_payload(self, rel: Path, path: Path) -> bytes | None:
+        """Return redacted upload bytes for a credential-bearing JSON config.
+
+        ``None`` means the file is not a secret config or needs no transform.
+        Raises when a secret config cannot be parsed: uploading the raw file
+        would leak its credentials, so the push fails closed instead.
+        """
+        if not _is_secret_json_path(rel):
+            return None
+        return _redact_secret_json_bytes(_file_bytes(path))
+
     def _mc(
         self,
         *args: str,
@@ -184,7 +336,23 @@ class FileSync:
             timeout=timeout,
         )
 
-    def _upload_file(self, path: Path, destination: str, data: bytes | None, **kwargs) -> None:
+    def _upload_file(
+        self,
+        path: Path,
+        destination: str,
+        data: bytes | None,
+        *,
+        content: bytes | None = None,
+        **kwargs,
+    ) -> None:
+        if content is not None:
+            # Redacted config bytes must be uploaded instead of the local file;
+            # keep the original filename so the object key stays unchanged.
+            with tempfile.TemporaryDirectory(prefix="qwenpaw-redacted-upload-") as directory:
+                snapshot = Path(directory) / path.name
+                snapshot.write_bytes(content)
+                self._mc("cp", str(snapshot), destination, check=True, **kwargs)
+            return
         if not _native_database(path):
             self._mc("cp", str(path), destination, check=True, **kwargs)
         elif data is not None:
@@ -372,6 +540,8 @@ class FileSync:
         for rel, entry in files.items():
             if not isinstance(entry, dict):
                 continue
+            if root == "worker" and _is_local_only_path(Path(rel)):
+                continue
             path = base / rel
             if not path.is_file() or path.is_symlink() or _database_sidecar(path):
                 continue
@@ -437,12 +607,21 @@ class FileSync:
                 rel = path.resolve().relative_to(local_root).as_posix()
             except ValueError:
                 continue
+            if _is_local_only_path(Path(rel)):
+                continue
             entry = files.get(rel)
             if not isinstance(entry, dict) or not entry.get("sha256"):
                 continue  # never pushed: no base to conflict against
             if path.stat().st_size > COMPARE_CONTENT_MAX_BYTES:
                 continue
-            local_sha = _sha256_file(path)
+            if _is_secret_json_path(Path(rel)):
+                # The baseline is the redacted upload, not the local file
+                # (which still carries the runtime token).
+                local_sha = hashlib.sha256(
+                    _redact_secret_json_bytes(_file_bytes(path))
+                ).hexdigest()
+            else:
+                local_sha = _sha256_file(path)
             if local_sha == entry.get("sha256"):
                 continue  # unchanged locally
             remote = self._cat_bytes(f"{self.remote_prefix}/{rel}")
@@ -464,6 +643,8 @@ class FileSync:
         for root, base in (("worker", self.local_dir), ("shared", self.shared_dir)):
             for rel, entry in (roots.get(root) or {}).items():
                 if not isinstance(entry, dict):
+                    continue
+                if root == "worker" and _is_local_only_path(Path(rel)):
                     continue
                 path = base / rel
                 if _database_sidecar(path):
@@ -500,6 +681,10 @@ class FileSync:
         # Startup restore runs before the SDK opens history. Preserve every
         # retained WAL's committed state as a standalone DB before mirroring.
         for path in local_dir.rglob("*"):
+            if remote_prefix == self.remote_prefix and _is_local_only_path(
+                path.relative_to(local_dir),
+            ):
+                continue
             if path.is_file() and _native_database(path) and any(Path(str(path) + suffix).exists() for suffix in SQLITE_SIDECARS):
                 protected[path.relative_to(local_dir).as_posix()] = _file_bytes(path)
         if protected:
@@ -545,6 +730,9 @@ class FileSync:
                     exclude_args.extend(("--exclude", rel))
         for suffix in SQLITE_SIDECARS:
             exclude_args.extend(("--exclude", ".qwenpaw/workspaces/**/*" + suffix))
+        if remote_prefix == self.remote_prefix:
+            for pattern in _LOCAL_ONLY_MIRROR_PATTERNS:
+                exclude_args.extend(("--exclude", pattern))
         for rel in sorted(protected):
             exclude_args.extend(("--exclude", rel))
         try:
@@ -650,13 +838,25 @@ class FileSync:
                 rel = path.resolve().relative_to(local_root)
             except ValueError:
                 raise ValueError(f"path is outside worker storage root: {path}") from None
-            if any(part in _MC_CONFIG_DIRS for part in rel.parts) or (
-                workspace_prompt and rel.as_posix() in _WORKSPACE_PROMPT_FILES
+            if (
+                any(part in _MC_CONFIG_DIRS for part in rel.parts)
+                or _is_local_only_path(rel)
+                or (
+                    workspace_prompt
+                    and rel.as_posix() in _WORKSPACE_PROMPT_FILES
+                )
             ):
                 continue
             key = f"{self.remote_prefix}/{rel.as_posix()}"
             data: Optional[bytes] = None
-            if path.stat().st_size <= COMPARE_CONTENT_MAX_BYTES:
+            payload = self._secret_json_payload(rel, path)
+            if payload is not None:
+                data = payload
+                local_sha = hashlib.sha256(data).hexdigest()
+                if self._cat_bytes(key) == data:
+                    self._record_pushed("worker", rel.as_posix(), local_sha)
+                    continue
+            elif path.stat().st_size <= COMPARE_CONTENT_MAX_BYTES:
                 # #1391: snapshot the bytes before any compare or upload;
                 # the baseline is derived from this content, never from a
                 # re-read at record time.
@@ -679,7 +879,12 @@ class FileSync:
                 # change does not close.
                 local_sha = _sha256_file(path)
             try:
-                self._upload_file(path, self._object_path(key), data)
+                if payload is not None:
+                    self._upload_file(
+                        path, self._object_path(key), data, content=payload,
+                    )
+                else:
+                    self._upload_file(path, self._object_path(key), data)
             except subprocess.CalledProcessError as exc:
                 raise RuntimeError(f"persist migrated state failed: {_mc_error_message(exc)}") from None
             if data is not None:
@@ -714,7 +919,10 @@ class FileSync:
                 rel = directory.resolve().relative_to(local_root)
             except ValueError:
                 raise ValueError(f"directory is outside worker storage root: {directory}") from None
-            if any(part in _MC_CONFIG_DIRS for part in rel.parts):
+            if (
+                any(part in _MC_CONFIG_DIRS for part in rel.parts)
+                or _is_local_only_path(rel)
+            ):
                 continue
             remote = self._object_path(f"{self.remote_prefix}/{rel.as_posix()}")
             # #1391: a directory push must not overwrite a newer remote
@@ -728,6 +936,7 @@ class FileSync:
             # otherwise be recorded as pushed).
             snapshots: List[tuple[str, str]] = []
             databases: List[Path] = []
+            secret_json: List[Path] = []
             excludes: List[str] = []
             for path in sorted(directory.rglob("*")):
                 if not path.is_file() or path.is_symlink():
@@ -737,7 +946,16 @@ class FileSync:
                 if any(part in _MC_CONFIG_DIRS for part in relative_path.parts):
                     excludes.append(rel_to_dir)
                     continue
+                if _is_local_only_path(rel / relative_path):
+                    excludes.append(rel_to_dir)
+                    continue
                 if workspace_prompt and (rel / rel_to_dir).as_posix() in _WORKSPACE_PROMPT_FILES:
+                    excludes.append(rel_to_dir)
+                    continue
+                if _is_secret_json_path(rel / relative_path):
+                    # Never mirror the raw config (it carries channel tokens);
+                    # push a redacted copy through push_paths after the mirror.
+                    secret_json.append(path)
                     excludes.append(rel_to_dir)
                     continue
                 if _native_database(path):
@@ -781,7 +999,11 @@ class FileSync:
                     f"{rel.as_posix()}/{rel_to_dir}",
                     sha256,
                 )
-            self.push_paths(path for path in databases if path.relative_to(directory).as_posix() not in conflict_set)
+            self.push_paths(
+                path
+                for path in [*databases, *secret_json]
+                if path.relative_to(directory).as_posix() not in conflict_set
+            )
             mirrored.append(rel.as_posix())
         return mirrored
 
@@ -910,7 +1132,11 @@ class FileSync:
                 key = f"{self.remote_prefix}/{rel}"
                 try:
                     data: Optional[bytes] = None
-                    if path.stat().st_size <= COMPARE_CONTENT_MAX_BYTES:
+                    payload = self._secret_json_payload(rel_path, path)
+                    if payload is not None:
+                        data = payload
+                        local_sha = hashlib.sha256(data).hexdigest()
+                    elif path.stat().st_size <= COMPARE_CONTENT_MAX_BYTES:
                         # Snapshot the bytes before any compare or upload;
                         # the baseline is derived from this content, never
                         # from a re-read at record time.
@@ -953,7 +1179,21 @@ class FileSync:
                     call_timeout = storage_timeout(rel)
                     if deadline is not None and call_timeout is None:
                         break
-                    self._upload_file(path, self._object_path(key), data, timeout=call_timeout)
+                    if payload is not None:
+                        self._upload_file(
+                            path,
+                            self._object_path(key),
+                            data,
+                            content=payload,
+                            timeout=call_timeout,
+                        )
+                    else:
+                        self._upload_file(
+                            path,
+                            self._object_path(key),
+                            data,
+                            timeout=call_timeout,
+                        )
                     if data is not None:
                         call_timeout = storage_timeout(rel)
                         if deadline is not None and call_timeout is None:
@@ -1055,8 +1295,13 @@ _WORKSPACE_PROMPT_FILES = {"AGENTS.md", "SOUL.md", "IDENTITY.md"}
 _WORKSPACE_PROMPT_FILES |= {f".qwenpaw/workspaces/default/{name}" for name in _WORKSPACE_PROMPT_FILES}
 
 
-def _skip_background_push(rel: Path, workspace_prompt: bool = False) -> bool:
+def _skip_background_push(
+    rel: Path,
+    workspace_prompt: bool = False,
+) -> bool:
     rel_path = rel.as_posix()
+    if _is_local_only_path(rel):
+        return True
     if workspace_prompt and rel_path in _WORKSPACE_PROMPT_FILES:
         return True
     excluded_prefixes = (
@@ -1125,7 +1370,15 @@ def _push_local_locked(sync: FileSync, since: float = 0) -> List[str]:
         key = f"{sync.remote_prefix}/{rel.as_posix()}"
         try:
             data: Optional[bytes] = None
-            if stat.st_size <= COMPARE_CONTENT_MAX_BYTES:
+            payload = sync._secret_json_payload(rel, path)
+            check_metadata = False
+            if payload is not None:
+                data = payload
+                local_sha = hashlib.sha256(data).hexdigest()
+                if sync._cat_bytes(key) == data:
+                    sync._record_pushed("worker", rel.as_posix(), local_sha)
+                    continue
+            elif stat.st_size <= COMPARE_CONTENT_MAX_BYTES:
                 # #1391: snapshot the bytes before any compare or upload;
                 # the baseline is derived from this content, never from a
                 # re-read at record time.
@@ -1148,7 +1401,12 @@ def _push_local_locked(sync: FileSync, since: float = 0) -> List[str]:
                 # (a write landing during the upload is a known window
                 # this change does not close).
                 local_sha = _sha256_file(path)
-            sync._upload_file(path, sync._object_path(key), data)
+            if payload is not None:
+                sync._upload_file(
+                    path, sync._object_path(key), data, content=payload,
+                )
+            else:
+                sync._upload_file(path, sync._object_path(key), data)
             if data is not None:
                 # #1391: bind the baseline to what the remote actually holds
                 # after the upload; a failed or empty read-back falls back
