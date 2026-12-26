@@ -142,6 +142,55 @@ def _agent_status_report_fields(payload: Dict[str, Any] | None) -> Dict[str, Any
     return fields
 
 
+def _read_plugin_version(plugins_dir: Path, plugin_id: str) -> str:
+    manifest = plugins_dir / plugin_id / "plugin.json"
+    try:
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ""
+    version = data.get("version")
+    return version.strip() if isinstance(version, str) else ""
+
+
+def _installed_bundle_version(worker_name: str) -> str:
+    candidates: list[Path] = []
+    for override in (os.getenv("AGENTTEAMS_WORKER_HOME", "").strip(), os.getenv("QWENPAW_WORKING_DIR", "").strip()):
+        if not override:
+            continue
+        root = Path(override)
+        candidates.extend([root / ".qwenpaw" / "plugins", root / "plugins"])
+    candidates.append(Path("/root/agentteams-fs/agents") / worker_name / ".qwenpaw" / "plugins")
+    candidates.append(Path("/root/manager-workspace/.qwenpaw/plugins"))
+    candidates.append(Path.cwd() / ".qwenpaw" / "plugins")
+    for plugins_dir in candidates:
+        version = _read_plugin_version(plugins_dir, "agentteams-matrix-channel")
+        if version:
+            return version
+    return ""
+
+
+def build_environment_fingerprint(worker_name: str, resource_kind: str = "workers") -> Dict[str, str] | None:
+    """Self-reported worker environment for canary fingerprint checks (MX-5).
+
+    The deployment supplies the container image digest via
+    AGENTTEAMS_CONTAINER_IMAGE_SHA; when no fingerprint input is available
+    the field is omitted so legacy heartbeats stay byte-compatible.
+    """
+    if resource_kind != "workers":
+        return None
+    image = (os.getenv("AGENTTEAMS_CONTAINER_IMAGE_SHA", "") or os.getenv("AGENTTEAMS_IMAGE", "")).strip()
+    sidecar = os.getenv("AGENTTEAMS_MATRIX_URL", "").strip()
+    bundle = os.getenv("AGENTTEAMS_BUNDLE_VERSION", "").strip() or _installed_bundle_version(worker_name)
+    if not (image or sidecar or bundle):
+        return None
+    return {
+        "runtime": "qwenpaw",
+        "container_image_sha": image,
+        "bundle_version": bundle,
+        "sidecar_url": sidecar,
+    }
+
+
 @dataclass(frozen=True)
 class ControllerHeartbeatReporter:
     """Report QwenPaw worker readiness and heartbeat to the AgentTeams controller."""
@@ -189,13 +238,16 @@ class ControllerHeartbeatReporter:
         body = None
         headers = {}
         skill_hot_reload = self.resource_kind == "workers" and os.getenv("AGENTTEAMS_WORKER_SKILL_HOT_RELOAD") == "1"
-        if last_active_at or agent_status or skill_hot_reload:
+        fingerprint = build_environment_fingerprint(self.worker_name, self.resource_kind)
+        if last_active_at or agent_status or skill_hot_reload or fingerprint:
             data: Dict[str, Any] = {}
             if last_active_at:
                 data["lastActiveAt"] = last_active_at
             data.update(_agent_status_report_fields(agent_status))
             if skill_hot_reload:
                 data["skillHotReload"] = True
+            if fingerprint:
+                data["environmentFingerprint"] = fingerprint
             body = json.dumps(data).encode("utf-8")
             headers["Content-Type"] = "application/json"
         token = self.token or _discover_auth_token()
