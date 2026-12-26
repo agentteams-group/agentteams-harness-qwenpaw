@@ -42,9 +42,20 @@ class FileActivityTest(unittest.TestCase):
             path.parent.mkdir()
             path.write_text('export const login = true')
             git('switch', '-c', 'other')
+            self.assertEqual(progress.file_activity(str(path))['base_branch'], 'feat/login')
+            git('switch', '-c', 'explicit', 'feat/login')
+            git('branch', '--set-upstream-to=other')
+            self.assertEqual(progress.file_activity(str(path))['base_branch'], 'feat/login')
+            git('switch', '--detach')
+            self.assertNotIn('base_branch', progress.file_activity(str(path)))
+            await display.tool(event(state='success', output='done'), finished=True)
             await display.tool(event(state='success', output='done'), finished=True)
             start, finish = [call.args[0] for call in send.await_args_list]
             self.assertEqual(finish['m.relates_to']['event_id'], '$start')
+            self.assertNotIn('org.agentteams.run', finish)
+            self.assertTrue(finish['org.agentteams.progress_only'])
+            self.assertEqual(finish['m.new_content']['org.agentteams.run']['blocks'][0]['arguments'],
+                             {'file_path': 'src/login.ts'})
             for payload, status in [(start, 'running'), (finish['m.new_content'], 'succeeded')]:
                 block = payload['org.agentteams.run']['blocks'][0]
                 self.assertEqual(block['status'], status)
@@ -60,6 +71,16 @@ class FileActivityTest(unittest.TestCase):
         self.assertEqual(progress.text_layout({'content': 'x\n' * 90}),
                          {'line_count': 90, 'line_widths': [1] * 24})
         self.assertEqual(progress.text_layout({'other': 'secret'}), {})
+
+    def test_history_lookup_cached_per_run_and_branch(self):
+        with patch.object(progress, 'branch_source', return_value='main') as lookup:
+            display = progress.MatrixProgress(None, 'run')
+            for _ in range(20):
+                self.assertEqual(display.source_for(Path('/repo'), 'feat/a'), 'main')
+            display.source_for(Path('/repo'), 'feat/b')
+            display.source_for(Path('/other'), 'feat/a')
+            progress.MatrixProgress(None, 'next').source_for(Path('/repo'), 'feat/a')
+            self.assertEqual(lookup.call_count, 4)
 
     def test_no_host_path(self):
         self.assertIsNone(progress.file_activity('../escape'))

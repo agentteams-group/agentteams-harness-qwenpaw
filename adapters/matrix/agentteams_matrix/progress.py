@@ -2,6 +2,8 @@
 import asyncio
 import json
 import logging
+import os
+from functools import lru_cache
 from itertools import islice
 from pathlib import Path
 import re
@@ -13,7 +15,48 @@ from run_progress import progress_text, progress_value as bounded
 logger = logging.getLogger(__name__)
 
 
-def file_activity(raw):
+def branch_source(root, branch):
+    """Read local creation evidence only. An upstream can change independently."""
+    deadline = time.monotonic() + 0.4
+
+    def git(*args):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return []
+        try:
+            result = subprocess.run(['git', '-C', str(root), *args], capture_output=True,
+                                    text=True, timeout=remaining, check=False, env={**os.environ, 'LC_ALL': 'C'})
+        except subprocess.TimeoutExpired:
+            return []
+        return result.stdout.splitlines() if not result.returncode else []
+
+    history = git('reflog', 'show', '-n', '256', '--format=%H %gd %gs', '--date=unix', 'refs/heads/' + branch)
+    if not history:
+        return None
+    commit, _, rest = history[-1].partition(' ')
+    ref, _, message = rest.partition(' ')
+    if not message.startswith('branch: Created from '):
+        return None
+    source = message.removeprefix('branch: Created from ')
+    if source == 'HEAD':
+        stamp = ref.rsplit('@', 1)[-1]
+        suffix = ' to ' + branch
+        prefix = f'{commit} HEAD@{stamp} checkout: moving from '
+        origins = [row[len(prefix):-len(suffix)] for row in
+                   git('reflog', 'show', '-n', '256', '--format=%H %gd %gs', '--date=unix', 'HEAD')
+                   if row.startswith(prefix) and row.endswith(suffix)]
+        if len(origins) != 1:
+            return None
+        source = origins[0]
+    if source == branch or re.fullmatch('[0-9a-f]{7,64}', source):
+        return None
+    refs = git('rev-parse', '--symbolic-full-name', '--verify', '--end-of-options', source)
+    if len(refs) == 1 and refs[0].startswith(('refs/heads/', 'refs/remotes/')):
+        return refs[0].removeprefix('refs/heads/').removeprefix('refs/remotes/')
+    return None
+
+
+def file_activity(raw, source_for=branch_source):
     """Use only the native project context. The Matrix process cwd may be unrelated."""
     if not isinstance(raw, str) or not raw or len(raw) > 4096:
         return None
@@ -47,6 +90,10 @@ def file_activity(raw):
             info.update(path=str(relative), workspace=root.name)
             if not result.returncode and len(lines) == 2:
                 info['branch'] = lines[1] if lines[1] != 'HEAD' else 'detached HEAD'
+                if lines[1] != 'HEAD':
+                    source = source_for(root, lines[1])
+                    if source:
+                        info['base_branch'] = source
             elif result.returncode:
                 branch = subprocess.run(['git', '-C', str(directory), 'symbolic-ref', '--short', 'HEAD'],
                                         capture_output=True, text=True, timeout=0.4, check=False)
@@ -72,6 +119,8 @@ def text_layout(arguments):
 class MatrixProgress:
     def __init__(self, send, run_id):
         self.send, self.run_id, self.calls = send, run_id, {}
+        # Recheck HEAD for each write, but resolve creation history once per checkout per run.
+        self.source_for = lru_cache(maxsize=32)(branch_source)
         self.child_count = 0
         self.pending_children = {}
         self.closed = False
@@ -102,7 +151,8 @@ class MatrixProgress:
         if segment:
             content['org.agentteams.run']['supplement_event_id'] = segment
         if previous:
-            content = {**content, 'm.new_content': content,
+            content = {'msgtype': 'm.notice', 'body': content['body'], 'org.agentteams.progress_only': True,
+                       'm.mentions': {'user_ids': []}, 'm.new_content': content,
                        'm.relates_to': {'rel_type': 'm.replace', 'event_id': previous}}
         response = await self.send(content)
         return getattr(response, 'event_id', None)
@@ -115,11 +165,15 @@ class MatrixProgress:
             identity = data['call_id']
             previous = self.calls.get(identity)
             if finished:
-                if not previous:
+                if not previous or previous['block']['status'] != 'running':
                     continue
                 block = {**previous['block'], 'result': bounded(data.get('output')),
                          'status': 'succeeded' if data.get('state') == 'success' else 'failed',
                          'finished_at': int(time.time() * 1000)}
+                if previous['event_id'] and block.get('file_activity'):
+                    # The original Matrix event already carries the bounded write input.
+                    # Keep the target and result usable even outside the history window.
+                    block['arguments'] = {'file_path': block['file_activity']['path']}
                 output = data.get('output')
                 output = output.strip() if isinstance(output, str) else ''
                 if block.get('subagents') and data['name'] == 'spawn_subagent':
@@ -147,8 +201,8 @@ class MatrixProgress:
                         state = 'completed' if output.startswith(prefix + 'completed.') else 'failed'
                         block['subagents'] = [{**block['subagents'][0], 'status': state}]
                         self.pending_children[task_id] = block['subagents'][0]
-                previous['block'] = block
                 await self.publish(block, previous['event_id'], segment=previous['segment'])
+                previous['block'] = block
             elif not previous:
                 arguments = data.get('arguments', {})
                 if isinstance(arguments, str):
@@ -161,7 +215,8 @@ class MatrixProgress:
                          'started_at': int(time.time() * 1000)}
                 if data['name'] in ('edit_file', 'write_file') and isinstance(arguments, dict):
                     try:
-                        activity = await asyncio.to_thread(file_activity, arguments.get('file_path') or arguments.get('path'))
+                        activity = await asyncio.to_thread(file_activity, arguments.get('file_path') or arguments.get('path'),
+                                                           self.source_for)
                         if activity:
                             if block['arguments'].get('truncated'):
                                 activity.update(text_layout(arguments))
