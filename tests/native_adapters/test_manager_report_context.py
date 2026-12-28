@@ -350,7 +350,10 @@ def test_sender_zone_is_refreshed_from_each_matrix_event(monkeypatch):
 
     def lookup(path):
         calls.append(path)
-        return {"effectiveTimezone": next(zones)}
+        zone = next(zones, None)
+        if zone is None:
+            raise OSError("Controller unavailable")
+        return {"effectiveTimezone": zone}
 
     monkeypatch.setattr(plugin, "_controller_json", lookup)
     meta = dict(room_id="!room:server", sender_id="@visitor:server", event_id="$event",
