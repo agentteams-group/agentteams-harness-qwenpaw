@@ -286,9 +286,13 @@ def test_leader_intake_limits_sources_to_team_and_scoped_humans(monkeypatch, tmp
         monkeypatch.delenv("TEAMHARNESS_RUNTIME_CONFIG", raising=False)
     admin = {"name": "human", **({"matrixUserID": "@external:elsewhere"} if explicit else {})}
     expected = "@external:elsewhere" if explicit else "@human:test"
+    from urllib.parse import urlencode
+    zone_lookup = "chat/timezone?" + urlencode({"room": "!source:test", "sender": expected})
     reads = []
     def read(route):
         reads.append(route)
+        if route == zone_lookup:
+            return {"effectiveTimezone": "Asia/Tokyo"}
         if route == "humans":
             # The Controller scopes this read for Leaders to L1 humans and
             # humans whose accessibleTeams covers their own Team. A peer
@@ -333,4 +337,28 @@ def test_leader_intake_limits_sources_to_team_and_scoped_humans(monkeypatch, tmp
                                   ('native_actor_token', plugin._native_actor)]:
                 if key in ctx.extras: variable.reset(ctx.extras.pop(key))
     asyncio.run(run())
-    assert reads == ['teams/own-team', 'humans']
+    assert reads == [zone_lookup, 'teams/own-team', 'humans']
+    assert any('Asia/Tokyo' in text for text in contexts)
+
+
+def test_sender_zone_is_refreshed_from_each_matrix_event(monkeypatch):
+    spec = importlib.util.spec_from_file_location("sender_zone_plugin", SOURCE)
+    plugin = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(plugin)
+    calls = []
+    zones = iter(["Asia/Tokyo", "America/New_York", "not a zone"])
+
+    def lookup(path):
+        calls.append(path)
+        return {"effectiveTimezone": next(zones)}
+
+    monkeypatch.setattr(plugin, "_controller_json", lookup)
+    meta = dict(room_id="!room:server", sender_id="@visitor:server", event_id="$event",
+                agent_matrix_user_id="@worker:server", body="@forged:server")
+    for zone in ("Asia/Tokyo", "America/New_York", "UTC", "UTC"):
+        assert zone in asyncio.run(plugin._sender_time_context(meta))
+    assert calls == ["chat/timezone?room=%21room%3Aserver&sender=%40visitor%3Aserver"] * 4
+    for extra in (dict(sender_id="@worker:server"), dict(event_id=""), dict(room_id=""),
+                  dict(teamharness_coordination={"kind": "handoff"}), dict(task_execution={"task_id": "T"})):
+        assert not asyncio.run(plugin._sender_time_context({**meta, **extra}))
+    assert len(calls) == 4
