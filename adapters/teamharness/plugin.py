@@ -12,6 +12,9 @@ from contextvars import ContextVar
 from contextlib import nullcontext
 import os
 from pathlib import Path
+from datetime import datetime
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+from itertools import islice
 import re
 import shlex
 import sys
@@ -1259,7 +1262,28 @@ async def _prepare_delivery_context(ctx: Any) -> None:
         ctx.extras["delivery_ack_token"] = _delivery_ack.set(acknowledgements)
 
 
-async def _sender_time_context(meta: dict[str, Any]) -> str:
+def _local_instants(inputs: Any, zone: str) -> str:
+    """Ground explicit offset-aware timestamps without asking the model to do calendar arithmetic."""
+    if not isinstance(inputs, list) or not inputs or not isinstance(inputs[-1], dict):
+        return ""
+    parts = inputs[-1].get("content")
+    if not isinstance(parts, list):
+        return ""
+    text = "\n".join(p["text"] for p in parts if isinstance(p, dict) and isinstance(p.get("text"), str))
+    stamps = re.finditer(r"(?<![0-9])[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt ][0-9]{2}:[0-9]{2}:[0-9]{2}"
+                         r"(?:\.[0-9]{1,6})?(?:[Zz]|[+-][0-9]{2}:[0-9]{2})(?![0-9])", text)
+    converted = {}
+    for match in islice(stamps, 8):
+        raw = match.group()
+        try:
+            instant = datetime.fromisoformat(raw.upper().replace("Z", "+00:00"))
+            converted[raw] = instant.astimezone(ZoneInfo(zone)).isoformat(" ")
+        except (ValueError, OverflowError, ZoneInfoNotFoundError):
+            continue
+    return "".join(f"\n{raw} = {local} ({zone})" for raw, local in converted.items())
+
+
+async def _sender_time_context(meta: dict[str, Any], inputs: Any = None) -> str:
     """Resolve personal reporting time once per live Matrix turn, never from message text."""
     room, sender, event = (meta.get(k) for k in ("room_id", "sender_id", "event_id"))
     if (not isinstance(room, str) or not room.startswith("!")
@@ -1276,7 +1300,7 @@ async def _sender_time_context(meta: dict[str, Any]) -> str:
         if isinstance(zone, str) and re.fullmatch(r"[A-Za-z0-9_+./-]{1,128}", zone):
             return (f"Current sender's verified reporting timezone for this turn: {zone}. "
                     "Use this fresh preference unless the user explicitly requests another zone. "
-                    "Report the converted date and time with its zone.")
+                    "Report the converted date and time with its zone." + _local_instants(inputs, zone))
     except Exception:
         # A transient Controller error must not block a reply or reuse a previous sender's zone.
         pass
@@ -1288,7 +1312,7 @@ async def _manager_report_context(ctx: Any) -> bool:
         return False
     request = ctx.request.model_dump() if hasattr(ctx.request, "model_dump") else vars(ctx.request)
     meta = _request_meta(ctx.request)
-    if hint := await _sender_time_context(meta):
+    if hint := await _sender_time_context(meta, request.get("input")):
         ctx.inject_context(hint, source="teamharness_sender_timezone")
     if meta.get("agent_matrix_user_id"):
         ctx.extras["native_actor_token"] = _native_actor.set(str(meta["agent_matrix_user_id"]))

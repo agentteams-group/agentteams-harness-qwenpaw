@@ -365,3 +365,19 @@ def test_sender_zone_is_refreshed_from_each_matrix_event(monkeypatch):
                   dict(teamharness_coordination={"kind": "handoff"}), dict(task_execution={"task_id": "T"})):
         assert not asyncio.run(plugin._sender_time_context({**meta, **extra}))
     assert len(calls) == 4
+
+
+def test_reporting_instants_respect_calendar_rollover_offsets_and_dst():
+    spec = importlib.util.spec_from_file_location("time_plugin", SOURCE)
+    plugin = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(plugin)
+    inputs = [{"content": [{"text": "1999-01-01T00:00:00Z"}]},
+              {"content": [{"text": "2026-12-27T17:00:00Z / 2026-07-05T01:30:00+02:00"},
+                           {"text": "2026-12-27T17:00:00Z 2026-02-30T12:00:00Z"}]}]
+    ny = plugin._local_instants(inputs, "America/New_York")
+    assert "2026-12-27 12:00:00-05:00" in ny
+    assert "2026-07-04 19:30:00-04:00" in ny
+    assert "1999" not in ny and "02-30" not in ny and ny.count("17:00:00Z") == 1
+    assert "2026-12-28 02:00:00+09:00" in plugin._local_instants(inputs, "Asia/Tokyo")
+    assert "2026-12-27 22:45:00+05:45" in plugin._local_instants(inputs, "Asia/Kathmandu")
+    assert not plugin._local_instants(inputs, "Invalid/Missing")
