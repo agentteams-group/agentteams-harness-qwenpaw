@@ -1299,8 +1299,8 @@ async def _sender_time_context(meta: dict[str, Any], inputs: Any = None) -> str:
         zone = data.get("effectiveTimezone")
         if isinstance(zone, str) and re.fullmatch(r"[A-Za-z0-9_+./-]{1,128}", zone):
             return (f"Current sender's verified reporting timezone for this turn: {zone}. "
-                    "Use this fresh preference unless the user explicitly requests another zone. "
-                    "Report the converted date and time with its zone." + _local_instants(inputs, zone))
+                    "Use this fresh lookup for dates and times unless explicitly asked for another zone. "
+                    "Include the zone when reporting a time." + _local_instants(inputs, zone))
     except Exception:
         # A transient Controller error must not block a reply or reuse a previous sender's zone.
         pass

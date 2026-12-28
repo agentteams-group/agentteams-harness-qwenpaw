@@ -359,7 +359,12 @@ def test_sender_zone_is_refreshed_from_each_matrix_event(monkeypatch):
     meta = dict(room_id="!room:server", sender_id="@visitor:server", event_id="$event",
                 agent_matrix_user_id="@worker:server", body="@forged:server")
     for zone in ("Asia/Tokyo", "America/New_York", "UTC", "UTC"):
-        assert zone in asyncio.run(plugin._sender_time_context(meta))
+        context = asyncio.run(plugin._sender_time_context(meta, [{"content": [{"text": "Confirm receipt."}]}]))
+        assert zone in context
+        # A reporting preference must not add a separate time request to the turn.
+        assert "Report the converted date and time" not in context
+        if zone != "UTC":
+            assert "when reporting a time" in context
     assert calls == ["chat/timezone?room=%21room%3Aserver&sender=%40visitor%3Aserver"] * 4
     for extra in (dict(sender_id="@worker:server"), dict(event_id=""), dict(room_id=""),
                   dict(teamharness_coordination={"kind": "handoff"}), dict(task_execution={"task_id": "T"})):
