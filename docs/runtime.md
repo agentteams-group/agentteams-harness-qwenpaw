@@ -113,6 +113,13 @@ This policy does not disable the ToolGuard or grant all shell commands.
   `AGENTTEAMS_AUTH_TOKEN` or `AGENTTEAMS_AUTH_TOKEN_FILE`.
 - Keep controller reporting as a bypass path: report failures are logged but do
   not block storage sync, desired-state apply, or QwenPaw runtime loops.
+- Workers self-report `environmentFingerprint` (`runtime`, `container_image_sha`,
+  `bundle_version`, `sidecar_url`) on ready/heartbeat reports for canary checks.
+  Supply the image digest with `AGENTTEAMS_CONTAINER_IMAGE_SHA` (or
+  `AGENTTEAMS_IMAGE`); the bundle version is read from the installed
+  `agentteams-matrix-channel` plugin, and `sidecar_url` comes from
+  `AGENTTEAMS_MATRIX_URL`. When none of those inputs exist the field is omitted,
+  keeping legacy heartbeat bodies unchanged; manager reports omit it.
 
 ### 1.5 AgentTeams Matrix Channel
 

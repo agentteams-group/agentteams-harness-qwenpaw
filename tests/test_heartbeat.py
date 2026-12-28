@@ -175,6 +175,52 @@ def test_worker_heartbeat_reports_skill_hot_reload(monkeypatch: pytest.MonkeyPat
     assert json.loads(requests[0]["body"]) == {"skillHotReload": True}
 
 
+def test_controller_reporter_reports_environment_fingerprint(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    server, requests = _start_server({"POST /api/v1/workers/worker-a/ready": (204, None)})
+    monkeypatch.setenv("AGENTTEAMS_AGENT_ROLE", "worker")
+    monkeypatch.setenv("AGENTTEAMS_CONTROLLER_URL", f"http://127.0.0.1:{server.server_port}")
+    monkeypatch.setenv("AGENTTEAMS_MATRIX_URL", "http://agentteams-controller:6167")
+    monkeypatch.setenv("AGENTTEAMS_CONTAINER_IMAGE_SHA", "sha256:c812")
+    monkeypatch.setenv("AGENTTEAMS_WORKER_HOME", str(tmp_path))
+    plugin_dir = tmp_path / ".qwenpaw" / "plugins" / "agentteams-matrix-channel"
+    plugin_dir.mkdir(parents=True)
+    (plugin_dir / "plugin.json").write_text(json.dumps({"version": "0.1.1-alpha.3"}), encoding="utf-8")
+    try:
+        reporter = ControllerHeartbeatReporter.from_env("worker-a")
+        assert reporter.report_ready("2026-05-13T00:00:00Z") is True
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    assert json.loads(requests[0]["body"]) == {
+        "lastActiveAt": "2026-05-13T00:00:00Z",
+        "environmentFingerprint": {
+            "runtime": "qwenpaw",
+            "container_image_sha": "sha256:c812",
+            "bundle_version": "0.1.1-alpha.3",
+            "sidecar_url": "http://agentteams-controller:6167",
+        },
+    }
+
+
+def test_controller_reporter_omits_environment_fingerprint_for_manager(monkeypatch: pytest.MonkeyPatch) -> None:
+    server, requests = _start_server({"POST /api/v1/managers/manager-a/ready": (204, None)})
+    monkeypatch.setenv("AGENTTEAMS_AGENT_ROLE", "manager")
+    monkeypatch.setenv("AGENTTEAMS_CONTROLLER_URL", f"http://127.0.0.1:{server.server_port}")
+    monkeypatch.setenv("AGENTTEAMS_MATRIX_URL", "http://agentteams-controller:6167")
+    try:
+        reporter = ControllerHeartbeatReporter.from_env("manager-a")
+        assert reporter.report_ready("2026-05-13T00:00:00Z") is True
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    assert json.loads(requests[0]["body"]) == {"lastActiveAt": "2026-05-13T00:00:00Z"}
+
+
 def test_controller_reporter_skips_auth_cluster_header(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
