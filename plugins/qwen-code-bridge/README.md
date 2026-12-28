@@ -98,7 +98,7 @@ curl -s http://127.0.0.1:8088/api/qwen-code-bridge/version -H "X-Agent-Id: $AGEN
 
 - 镜像内置的桥（例如 0.3.0）是**基线版本**。Worker 启动与 runtime 配置重放时会比较 `plugin.json` 的版本：已安装版本更高则**保留**（不再被镜像覆盖）；已安装版本更低、缺失或不完整则用镜像修复；版本相同但内容不同则按镜像刷新（同版本刷新），并保留镜像的 `.agentteams-builtin-plugin.sha256` 标记。
 - 插件安装在 worker home 的 `.qwenpaw/plugins/qwen-code-bridge`，该目录随 worker home 同步到对象存储，容器重启/重建后仍在。升级后用 `GET /api/plugins`（或 controller 的 `GET /api/v1/workers/{name}/plugins`）核对版本。
-- 离线升级：可直接调用 QwenPaw 的 zip 上传接口（`POST /api/plugins/upload?force=true`）。带本地制品源的 controller 构建（dev 分支；v1.2.9 没有）还支持 `source:"local"` + `AGENTTEAMS_PLUGIN_ARTIFACT_DIR`，走 `POST /api/v1/workers/{name}/plugins/install`，请求里指定 `pluginId: "qwen-code-bridge"`（模块键 `qwenpaw-qwencode-bridge`）；详见 AgentTeams 的模块更新文档。
+- 离线升级：用本仓的 `scripts/install-plugin-zip.py`（`--zip` + `--api-base` 上传到运行中的 worker，或 `--cli` 在 worker 主机/容器内离线安装；模块键 `qwenpaw-qwencode-bridge` → pluginId `qwen-code-bridge`，ZIP 命名与校验规则同 Millforge 索引；`--artifact-dir` 可读取 `<module>/<version>/<artifact>` 布局）。ZIP 只需在操作者或 worker 主机可达：API 模式从操作者主机流式上传，CLI 模式在 worker 主机本地读取；不需要 Controller 级制品目录，也不新增 Controller 配置/请求字段。AgentTeams #1879 的 `source:"local"` + `AGENTTEAMS_PLUGIN_ARTIFACT_DIR` 路径由本入口取代，详见 [离线/本地插件安装指南](../../docs/local-plugin-install.md)。仍可直接调用 QwenPaw 的 zip 上传接口（`POST /api/plugins/upload?force=true`）。
 - 版本低于当前镜像基线的旧 zip 会在下次启动时被基线升级，因此这条路径用于升级/修复，不用于长期降级。
 
 **自打包**（产出 `qwen-code-bridge-<version>.zip` + `sha256sums.txt` + `release-manifest.json`，zip 不含 `__pycache__`/`tests`/`state`/`web-shell/dist`/`*.pyc`/`*.log`）：
@@ -110,10 +110,10 @@ sh scripts/package.sh [输出目录]   # 缺省输出到 /tmp
 ## 模块化/发布
 
 - 模块清单 `plugin.yaml`（bridge 形态：`runtime` / `entry` / `package.include`），由 `plugins/scripts/validate-plugin.rb` 校验（含 entry 走 bridge 分支，无 entry 走 TeamHarness 路径）。
-- **源码在 AgentTeams 仓**（本目录）；**分发在千锻（millforge）仓**，模块键 `qwenpaw-qwencode-bridge`，pluginId `qwen-code-bridge`。
+- **源码在本仓**（`plugins/qwen-code-bridge/`）；**分发在千锻（millforge）仓**，模块键 `qwenpaw-qwencode-bridge`，pluginId `qwen-code-bridge`。
 - 千锻分三个通道：`stable` / `beta` / `alpha`，索引在 `releases/<channel>/channels.json`，产物在 `releases/<module>/<version>/`。
 - 当前发布：**stable 0.3.0**（`qwenpaw-qwencode-bridge-0.3.0.zip`，源码提交 `c31dc45df`）；`alpha`/`beta` 已开槽位、暂无版本。
-- 安装/升级走 controller 的模块更新端点，契约见 [Core 模块更新文档](https://github.com/agentscope-ai/AgentTeams/blob/main/docs/usage/module-update.md)。源码及打包已迁移到 QwenPaw Harness；插件身份（`qwen-code-bridge`）、配置项、持久化状态和本地 zip 上传/热加载路径不变。
+- 在线安装/升级仍可走 controller 的模块更新端点，契约见 [Core 模块更新文档](https://github.com/agentscope-ai/AgentTeams/blob/main/docs/usage/module-update.md)；离线/本地 zip 安装走本仓 `scripts/install-plugin-zip.py`。源码及打包已迁移到 QwenPaw Harness；插件身份（`qwen-code-bridge`）、配置项、持久化状态和本地 zip 上传/热加载路径不变。
 
 ### 3) 原生 Web 控制台（可选但推荐）
 

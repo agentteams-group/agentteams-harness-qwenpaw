@@ -1,0 +1,32 @@
+{
+  "plugin": "workerflow",
+  "assetDir": "workerflow",
+  "copy": [
+    "plugin.py"
+  ],
+  "validate": "scripts/validate-qwenpaw-plugin.rb",
+  "manifest": {
+    "id": "workerflow",
+    "name": "WorkerFlow",
+    "type": "general",
+    "description": "Worker-local workflow plugin for QwenPaw agents and subagents.",
+    "author": "AgentTeams",
+    "entry": {
+      "backend": "plugin.py"
+    },
+    "dependencies": [],
+    "min_version": "2.2.0",
+    "qwenpaw_version": {
+      "min": "2.2.0",
+      "max": "2.3.0"
+    },
+    "meta": {
+      "category": "workerflow",
+      "features": [
+        "worker-internal-workflow",
+        "temporary-agent-lifecycle",
+        "workerflow-mcp"
+      ]
+    }
+  }
+}
