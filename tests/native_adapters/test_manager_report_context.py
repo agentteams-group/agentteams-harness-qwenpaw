@@ -359,7 +359,13 @@ def test_sender_zone_is_refreshed_from_each_matrix_event(monkeypatch):
     meta = dict(room_id="!room:server", sender_id="@visitor:server", event_id="$event",
                 agent_matrix_user_id="@worker:server", body="@forged:server")
     for zone in ("Asia/Tokyo", "America/New_York", "UTC", "UTC"):
-        assert zone in asyncio.run(plugin._sender_time_context(meta))
+        context = asyncio.run(plugin._sender_time_context(meta, [{"content": [{"text": "Confirm receipt."}]}]))
+        assert zone in context
+        # A reporting preference must not add a separate time request to the turn.
+        assert "Report the converted date and time" not in context
+        if zone != "UTC":
+            assert "Include the zone" not in context
+            assert "unless the user requests another zone" in context
     assert calls == ["chat/timezone?room=%21room%3Aserver&sender=%40visitor%3Aserver"] * 4
     for extra in (dict(sender_id="@worker:server"), dict(event_id=""), dict(room_id=""),
                   dict(teamharness_coordination={"kind": "handoff"}), dict(task_execution={"task_id": "T"})):
@@ -377,6 +383,7 @@ def test_reporting_instants_respect_calendar_rollover_offsets_and_dst():
     ny = plugin._local_instants(inputs, "America/New_York")
     assert "2026-12-27 12:00:00-05:00" in ny
     assert "2026-07-04 19:30:00-04:00" in ny
+    assert "(America/New_York)" not in ny
     assert "1999" not in ny and "02-30" not in ny and ny.count("17:00:00Z") == 1
     assert "2026-12-28 02:00:00+09:00" in plugin._local_instants(inputs, "Asia/Tokyo")
     assert "2026-12-27 22:45:00+05:45" in plugin._local_instants(inputs, "Asia/Kathmandu")

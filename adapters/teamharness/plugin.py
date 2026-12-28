@@ -1280,7 +1280,7 @@ def _local_instants(inputs: Any, zone: str) -> str:
             converted[raw] = instant.astimezone(ZoneInfo(zone)).isoformat(" ")
         except (ValueError, OverflowError, ZoneInfoNotFoundError):
             continue
-    return "".join(f"\n{raw} = {local} ({zone})" for raw, local in converted.items())
+    return "".join(f"\n{raw} = {local}" for raw, local in converted.items())
 
 
 async def _sender_time_context(meta: dict[str, Any], inputs: Any = None) -> str:
@@ -1298,9 +1298,10 @@ async def _sender_time_context(meta: dict[str, Any], inputs: Any = None) -> str:
         data = await asyncio.to_thread(_controller_json, "chat/timezone?" + query)
         zone = data.get("effectiveTimezone")
         if isinstance(zone, str) and re.fullmatch(r"[A-Za-z0-9_+./-]{1,128}", zone):
+            # A per-turn preference is input data. Do not prescribe the reply format.
             return (f"Current sender's verified reporting timezone for this turn: {zone}. "
-                    "Use this fresh preference unless the user explicitly requests another zone. "
-                    "Report the converted date and time with its zone." + _local_instants(inputs, zone))
+                    "Default for local dates and times unless the user requests another zone."
+                    + _local_instants(inputs, zone))
     except Exception:
         # A transient Controller error must not block a reply or reuse a previous sender's zone.
         pass
