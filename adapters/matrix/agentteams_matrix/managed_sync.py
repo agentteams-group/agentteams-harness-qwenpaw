@@ -14,6 +14,7 @@ from task_coordination import requires_room_history
 from runtime_control import GROUP_CONTROL_EVENT
 from task_recovery import MetadataConflict, RecoveryConflict
 from worker_matrix_history import backfill_round, history_blocking, history_incomplete
+from worker_matrix_raw import _retired_content as verified_retired_content
 from worker_matrix_state import display_only_progress, matrix_event_key
 
 log = logging.getLogger(__name__)
@@ -197,8 +198,14 @@ class ManagedNioSync:
         for event, key, parent_key in reversed(candidates):
             saved = cached[key] if key in cached else await asyncio.to_thread(self.matrix.input, key)
             if saved and saved["intent"] in {"message", "context"}:
-                if (saved["input"]["content"] != event.source["content"]
-                        or saved["input"]["sender"] != event.sender):
+                original = saved["input"]
+                content = original.get("content")
+                # Delivery can retire the body while keeping the immutable event
+                # digest. Verify the Matrix copy without repopulating the ledger.
+                if digest := saved.get("retired_content_sha256"):
+                    content = verified_retired_content(event.source, original, digest)
+                if (content is None or content != event.source["content"]
+                        or original["sender"] != event.sender or content.get("body") != event.body):
                     continue
                 sender = event.sender
             elif parent_key:
