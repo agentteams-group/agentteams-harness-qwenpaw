@@ -344,6 +344,16 @@ def _edit_fallback_html(text: str) -> str:
     return f"<p>* {escaped}</p>"
 
 
+def _media_name_and_caption(event: Any, fallback: str) -> tuple[str, str]:
+    """Matrix clients send body as a caption only alongside a distinct filename."""
+    body = event.body or ""
+    source = getattr(event, "source", {}) or {}
+    name = (source.get("content") or {}).get("filename")
+    if isinstance(name, str) and name:
+        return name, body if body != name else ""
+    return body or fallback, ""
+
+
 def _matrix_event_payload_size(content: Dict[str, Any]) -> int:
     return len(
         json.dumps(
@@ -2754,8 +2764,10 @@ class AgentTeamsMatrixChannel(BaseChannel):
 
         if mxc_url and key and iv:
             eid = event.event_id[:8].lstrip("$")
-            filename = body or f"matrix_media_{eid}"
-            filename = f"{eid}_{filename}"
+            name, caption = _media_name_and_caption(event, f"matrix_media_{eid}")
+            if caption:
+                content_parts.append(TextContent(type=ContentType.TEXT, text=caption))
+            filename = f"{eid}_{name}"
             local_path = await self._download_encrypted_mxc(
                 mxc_url,
                 filename,
@@ -2776,7 +2788,7 @@ class AgentTeamsMatrixChannel(BaseChannel):
                     else:
                         _no_vis = (
                             "[User sent an image (current model does not "
-                            f"support image input): {body or filename}]"
+                            f"support image input): {name}]"
                         )
                         content_parts.append(
                             TextContent(
@@ -2803,14 +2815,14 @@ class AgentTeamsMatrixChannel(BaseChannel):
                         FileContent(
                             type=ContentType.FILE,
                             file_url=file_uri,
-                            filename=body or filename,
+                            filename=name,
                         ),
                     )
             else:
                 content_parts.append(
                     TextContent(
                         type=ContentType.TEXT,
-                        text=f"[Encrypted media unavailable: {body}]",
+                        text=f"[Encrypted media unavailable: {name}]",
                     ),
                 )
 
@@ -3580,8 +3592,10 @@ class AgentTeamsMatrixChannel(BaseChannel):
             # Strip leading '$' from Matrix event IDs to avoid URI encoding
             # issues ($→%24 breaks agentscope's image extension check).
             eid = event.event_id[:8].lstrip("$")
-            filename = (getattr(event, "source", {}) or {}).get("content", {}).get("filename") or body or f"matrix_media_{eid}"
-            filename = f"{eid}_{filename}"
+            name, caption = _media_name_and_caption(event, f"matrix_media_{eid}")
+            if caption:
+                content_parts.append(TextContent(type=ContentType.TEXT, text=caption))
+            filename = f"{eid}_{name}"
             local_path = await self._download_mxc(mxc_url, filename)
             if local_path:
                 file_uri = Path(local_path).as_uri()
@@ -3597,7 +3611,7 @@ class AgentTeamsMatrixChannel(BaseChannel):
                         # No vision: downgrade image to text
                         _no_vis = (
                             "[User sent an image (current model does not "
-                            f"support image input): {body or filename}]"
+                            f"support image input): {name}]"
                         )
                         content_parts.append(
                             TextContent(
@@ -3624,14 +3638,14 @@ class AgentTeamsMatrixChannel(BaseChannel):
                         FileContent(
                             type=ContentType.FILE,
                             file_url=file_uri,
-                            filename=body or filename,
+                            filename=name,
                         ),
                     )
             else:
                 content_parts.append(
                     TextContent(
                         type=ContentType.TEXT,
-                        text=f"[Media unavailable: {body}]",
+                        text=f"[Media unavailable: {name}]",
                     ),
                 )
 

@@ -286,9 +286,13 @@ def test_leader_intake_limits_sources_to_team_and_scoped_humans(monkeypatch, tmp
         monkeypatch.delenv("TEAMHARNESS_RUNTIME_CONFIG", raising=False)
     admin = {"name": "human", **({"matrixUserID": "@external:elsewhere"} if explicit else {})}
     expected = "@external:elsewhere" if explicit else "@human:test"
+    from urllib.parse import urlencode
+    zone_lookup = "chat/timezone?" + urlencode({"room": "!source:test", "sender": expected})
     reads = []
     def read(route):
         reads.append(route)
+        if route == zone_lookup:
+            return {"effectiveTimezone": "Asia/Tokyo"}
         if route == "humans":
             # The Controller scopes this read for Leaders to L1 humans and
             # humans whose accessibleTeams covers their own Team. A peer
@@ -333,4 +337,47 @@ def test_leader_intake_limits_sources_to_team_and_scoped_humans(monkeypatch, tmp
                                   ('native_actor_token', plugin._native_actor)]:
                 if key in ctx.extras: variable.reset(ctx.extras.pop(key))
     asyncio.run(run())
-    assert reads == ['teams/own-team', 'humans']
+    assert reads == [zone_lookup, 'teams/own-team', 'humans']
+    assert any('Asia/Tokyo' in text for text in contexts)
+
+
+def test_sender_zone_is_refreshed_from_each_matrix_event(monkeypatch):
+    spec = importlib.util.spec_from_file_location("sender_zone_plugin", SOURCE)
+    plugin = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(plugin)
+    calls = []
+    zones = iter(["Asia/Tokyo", "America/New_York", "not a zone"])
+
+    def lookup(path):
+        calls.append(path)
+        zone = next(zones, None)
+        if zone is None:
+            raise OSError("Controller unavailable")
+        return {"effectiveTimezone": zone}
+
+    monkeypatch.setattr(plugin, "_controller_json", lookup)
+    meta = dict(room_id="!room:server", sender_id="@visitor:server", event_id="$event",
+                agent_matrix_user_id="@worker:server", body="@forged:server")
+    for zone in ("Asia/Tokyo", "America/New_York", "UTC", "UTC"):
+        assert zone in asyncio.run(plugin._sender_time_context(meta))
+    assert calls == ["chat/timezone?room=%21room%3Aserver&sender=%40visitor%3Aserver"] * 4
+    for extra in (dict(sender_id="@worker:server"), dict(event_id=""), dict(room_id=""),
+                  dict(teamharness_coordination={"kind": "handoff"}), dict(task_execution={"task_id": "T"})):
+        assert not asyncio.run(plugin._sender_time_context({**meta, **extra}))
+    assert len(calls) == 4
+
+
+def test_reporting_instants_respect_calendar_rollover_offsets_and_dst():
+    spec = importlib.util.spec_from_file_location("time_plugin", SOURCE)
+    plugin = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(plugin)
+    inputs = [{"content": [{"text": "1999-01-01T00:00:00Z"}]},
+              {"content": [{"text": "2026-12-27T17:00:00Z / 2026-07-05T01:30:00+02:00"},
+                           {"text": "2026-12-27T17:00:00Z 2026-02-30T12:00:00Z"}]}]
+    ny = plugin._local_instants(inputs, "America/New_York")
+    assert "2026-12-27 12:00:00-05:00" in ny
+    assert "2026-07-04 19:30:00-04:00" in ny
+    assert "1999" not in ny and "02-30" not in ny and ny.count("17:00:00Z") == 1
+    assert "2026-12-28 02:00:00+09:00" in plugin._local_instants(inputs, "Asia/Tokyo")
+    assert "2026-12-27 22:45:00+05:45" in plugin._local_instants(inputs, "Asia/Kathmandu")
+    assert not plugin._local_instants(inputs, "Invalid/Missing")

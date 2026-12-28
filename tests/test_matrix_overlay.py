@@ -1551,3 +1551,16 @@ def test_handoff_uses_verified_receipt_at_enqueue(monkeypatch, legacy, stale, ma
     if managed:
         channel._task_execution.accept_input.assert_awaited_once_with(room.room_id, event, "control")
         assert payload["meta"]["shared_input_keys"] == ["key"]
+
+
+@pytest.mark.parametrize("encrypted", [False, True])
+def test_media_caption_and_filename_remain_separate(encrypted):
+    module = _load_overlay_module()
+    event = SimpleNamespace(body="Summarize the attachment", source={"content": {"filename": "notes.txt"}})
+    if encrypted:
+        event.source["content"]["file"] = {"url": "mxc://server/media"}
+    assert module._media_name_and_caption(event, "fallback") == ("notes.txt", "Summarize the attachment")
+    event.body = "notes.txt"
+    assert module._media_name_and_caption(event, "fallback") == ("notes.txt", "")
+    event.source["content"].pop("filename")
+    assert module._media_name_and_caption(event, "fallback") == ("notes.txt", "")
