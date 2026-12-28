@@ -1,0 +1,33 @@
+{
+  "plugin": "agentteams-matrix",
+  "packageId": "agentteams-matrix-channel",
+  "artifactStem": "agentteams-matrix-channel",
+  "stableArtifact": false,
+  "packageRoot": "agentteams-matrix-channel",
+  "assetDir": ".",
+  "bundleEntries": ["core"],
+  "copy": [
+    "plugin.py",
+    "agentteams_matrix"
+  ],
+  "validate": "scripts/validate-qwenpaw-plugin.rb",
+  "manifest": {
+    "id": "agentteams-matrix-channel",
+    "name": "AgentTeams Matrix Channel",
+    "type": "channel",
+    "description": "AgentTeams-owned Matrix transport for managed workers.",
+    "author": "AgentTeams",
+    "entry": {
+      "backend": "plugin.py"
+    },
+    "dependencies": [],
+    "min_version": "2.2.0",
+    "qwenpaw_version": {
+      "min": "2.2.0",
+      "max": "2.3.0"
+    },
+    "meta": {
+      "category": "matrix"
+    }
+  }
+}
