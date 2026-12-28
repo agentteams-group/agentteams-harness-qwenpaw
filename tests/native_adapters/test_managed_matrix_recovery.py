@@ -399,3 +399,52 @@ async def test_long_room_commits_ordered_native_inputs_in_bounded_batches():
     assert sizes == [10] * 10 + [20] * 10 + [30] * 10 + [40] * 10 + [45] * 5
     execution.matrix.input.assert_not_called()
     assert [c.args[0] for c in execution.matrix.native_committed.call_args_list] == keys
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("batch", [False, True])
+@pytest.mark.parametrize("change", ["none", "body", "time", "sender", "type", "redacted", "acl", "missing"])
+async def test_rebuild_after_controller_reclaims_message(batch, change):
+    import hashlib
+    import json
+    from nio import RoomContextResponse, RoomMessageText
+    from worker_matrix_state import matrix_event_key
+
+    room, sender = "!room:test", "@human:test"
+    source = {"sender": sender, "type": "m.room.message", "origin_server_ts": 123,
+              "event_id": "$original", "content": {"body": "保留 <name> & default", "msgtype": "m.text"}}
+    row = record(room, "$original")
+    row["input"] = {**source, "content": None}
+    # The Controller uses Go JSON escaping for the stored digest.
+    payload = r'{"body":"保留 \u003cname\u003e \u0026 default","msgtype":"m.text"}'
+    row["retired_content_sha256"] = hashlib.sha256(payload.encode()).hexdigest()
+    if change == "body":
+        source["content"]["body"] = "other"
+    elif change == "time":
+        source["origin_server_ts"] += 1
+    elif change == "sender":
+        source["sender"] = "@other:test"
+    elif change == "type":
+        source["type"] = "m.sticker"
+    elif change == "redacted":
+        source["unsigned"] = {"redacted_because": {}}
+    elif change == "missing":
+        del row["retired_content_sha256"]
+    rows = {matrix_event_key(room, "$original"): row}
+    sync = runner(rows)
+    sync.channel.history_limit = 10
+    sync.channel.share_session_in_group = True
+    sync.acl_denial = AsyncMock(return_value=change == "acl")
+    sync.matrix.batch_enabled = batch
+    sync.matrix.read_batch = Mock(return_value=rows)
+    message = Mock(spec=RoomMessageText, source=source, sender=source["sender"],
+                   event_id="$original", body=source["content"]["body"])
+    sync.client.room_context = AsyncMock(return_value=Mock(spec=RoomContextResponse, room_id=room,
+        event=SimpleNamespace(event_id="$new"), events_before=[message]))
+    result = await sync.room_context(record(room, "$new"))
+    if change == "none":
+        assert json.loads(result.split("\n", 1)[1]) == [
+            {"sender": sender, "event_id": "$original", "body": source["content"]["body"]}]
+    else:
+        assert result == ""
+    assert row["input"]["content"] is None
