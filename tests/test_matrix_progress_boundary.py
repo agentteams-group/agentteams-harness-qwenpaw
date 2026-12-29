@@ -337,7 +337,7 @@ def test_internal_review_replay_uses_verified_ingress_and_existing_input(monkeyp
                                'teamharness_coordination': assignment},
               'input': [{'content': [{'text': 'Review'}]}]}
     records = {
-        'coordination/events/' + identity: {'control': packet, 'status': 'completed', 'actor': sender,
+        'coordination/events/' + identity: {'protocol': 'task/v1', 'control': packet, 'status': 'completed', 'actor': sender,
                                            'recipient': own, 'room_id': room, 'native_id': 'matrix:$current'},
         'tasks/child/meta': {'status': 'submitted', 'submission_id': 's1', 'main_task_id': 'main'},
         'tasks/main/meta': {'status': 'in_progress', 'task_kind': 'main',
