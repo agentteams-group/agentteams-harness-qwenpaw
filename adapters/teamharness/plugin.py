@@ -662,12 +662,6 @@ def _sanitizer_factory(_ctx: Any, _agent_config: Any):
                         args["requesterReplyRoute"] = route
                     if coordinator:
                         args["coordinatorReplyRoute"] = coordinator
-                elif name == "projectflow" and args.get("action") in {"start_project", "create_project", "create_quick_project"}:
-                    if isinstance(args.get("payload"), dict):
-                        if route:
-                            args["payload"]["requesterReplyRoute"] = route
-                        if coordinator:
-                            args["payload"]["replyRoute"] = coordinator
                 if json_input:
                     call.input = json.dumps(args, ensure_ascii=False)
             creation_source, related_sources = "", None
@@ -1292,7 +1286,7 @@ async def _manager_report_context(ctx: Any) -> bool:
             raise RecoveryConflict("Task execution changed before native reasoning")
         if not task.get("task_plan_id"):
             return True
-        await _prepare_public_task_event(ctx, {"kind": "task_assigned", "task_id": identity["task_id"], "main_task_id": task.get("main_task_id", ""), "project_id": task.get("project_id", ""), "delivery_id": task.get("notifyTxn")})
+        await _prepare_public_task_event(ctx, {"kind": "task_assigned", "task_id": identity["task_id"], "main_task_id": task.get("main_task_id", ""), "delivery_id": task.get("notifyTxn")})
         return False
     if meta.get("event_id"):
         ctx.extras["source_event_token"] = _source_event.set(str(meta["event_id"]))
@@ -1308,7 +1302,7 @@ async def _manager_report_context(ctx: Any) -> bool:
     receipt = {}
     if meta.get("teamharness_matrix_coordination"):
         receipt = await _phase_module().until_available(_controller_json, "coordination/events/" + urllib.parse.quote(api_event.get("id", ""), safe=""))
-        if (api_event.get("kind") not in {"assistant_digest", "task_persist", "handoff", "task_assigned", "task_submitted", "project_ready", "main_task_ready"}
+        if (api_event.get("kind") not in {"assistant_digest", "task_persist", "handoff", "task_assigned", "task_submitted", "main_task_ready"}
                 or receipt.get("actor") != meta.get("sender_id")
                 or receipt.get("recipient") != meta.get("agent_matrix_user_id")
                 or receipt.get("room_id", "") != meta.get("room_id", "")
@@ -1354,21 +1348,6 @@ async def _manager_report_context(ctx: Any) -> bool:
     if os.getenv("AGENTTEAMS_AGENT_ROLE") != "manager" and isinstance(coordinator, dict) and coordinator.get("target_session"):
         ctx.extras["coordinator_route_token"] = _coordinator_route.set(coordinator)
         ctx.inject_context("Send the verified final result to this coordinator replyRoute; the coordinator relays it to the original requester: " + json.dumps(coordinator), source="teamharness_coordinator_route")
-    if api_event.get("kind") == "project_ready":
-        project = await asyncio.to_thread(_controller_json, "projects/" + urllib.parse.quote(api_event["project_id"], safe="") + "/meta")
-        nodes = project.get("tasks", [])
-        parents = {node.get("parent_task_id") for node in nodes}
-        leaves = [node for node in nodes if node.get("task_id") not in parents]
-        if (os.getenv("AGENTTEAMS_AGENT_ROLE") not in {"leader", "team_leader"}
-                or project.get("status") != "active" or project.get("plan_type") == "loop"
-                or not leaves or any(node.get("status") != "completed" for node in leaves)):
-            return True
-        ctx.inject_context("Verify the accepted Project results and call projectflow complete_project with projectId and report.", source="teamharness_prepared_closure")
-        for tool in await ctx.agent.toolkit.get_tool_schemas():
-            name = tool["function"]["name"]
-            if name.split("__")[-1].lower() in {"execute_shell_command", "bash", "write_file", "edit_file", "edit", "write"}:
-                await ctx.agent.toolkit.remove_tool(name)
-        return False
     if (os.getenv("AGENTTEAMS_AGENT_ROLE") != "manager"
             and (os.getenv("AGENTTEAMS_AGENT_ROLE") not in {"leader", "team_leader"} or api_event)):
         return False
@@ -1428,21 +1407,21 @@ async def _manager_report_context(ctx: Any) -> bool:
             # authorizes the event's sender for the specific prompt operation.
             return False
         main_id = event.get("task_id") if event.get("type") == "MAIN_TASK_COMPLETED" else ""
-        if not main_id and (event.get("type") != "PROJECT_COMPLETED" or not event.get("project_id")):
+        if not main_id:
             return True
-        project = await asyncio.to_thread(_controller_json, ("tasks/" + urllib.parse.quote(main_id, safe="") if main_id else "projects/" + urllib.parse.quote(event["project_id"], safe="")) + "/meta")
-        if project.get("status") != "completed":
+        main_task = await asyncio.to_thread(_controller_json, "tasks/" + urllib.parse.quote(main_id, safe="") + "/meta")
+        if main_task.get("status") != "completed":
             return True
-        team = await asyncio.to_thread(_controller_json, "teams/" + urllib.parse.quote(project.get("team_id", ""), safe=""))
+        team = await asyncio.to_thread(_controller_json, "teams/" + urllib.parse.quote(main_task.get("team_id", ""), safe=""))
         if not any(m.get("role") == "team_leader" and m.get("matrixUserID") == sender for m in team.get("members", [])):
             return True
         report = meta.get("teamharness_final_report")
-        if (meta.get("api_projection") and api_event.get("kind") in {"project_completed", "main_task_completed"}
-                and (api_event.get("main_task_id") == main_id if main_id else api_event.get("project_id") == event["project_id"])
+        if (meta.get("api_projection") and api_event.get("kind") == "main_task_completed"
+                and api_event.get("main_task_id") == main_id
                 and isinstance(report, str) and report.strip()):
             ctx.extras["verified_final_report"] = report
             return True
-        route = project.get("requester_reply_route") or {}
+        route = main_task.get("requester_reply_route") or {}
         if route:
             ctx.extras["final_route_token"] = _requester_route.set(route)
             ctx.inject_context("The verified final result belongs to this requester route; send the outcome there: " + json.dumps(route), source="teamharness_final_route")

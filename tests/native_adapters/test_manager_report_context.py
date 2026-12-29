@@ -92,7 +92,8 @@ def test_matrix_assignment_requires_registered_leader(monkeypatch, sender, skip)
 @pytest.mark.parametrize("sender,event,skip", [
     ("@human:test", {}, False),
     ("@leader:test", {}, True),
-    ("@leader:test", {"type": "PROJECT_COMPLETED", "project_id": "p"}, False),
+    ("@leader:test", {"type": "PROJECT_COMPLETED", "project_id": "p"}, True),
+    ("@leader:test", {"type": "MAIN_TASK_COMPLETED", "task_id": "p"}, False),
 ])
 def test_request_origin_selects_management_or_report_tools(tmp_path, monkeypatch, sender, event, skip):
     spec = importlib.util.spec_from_file_location("manager_report_plugin", SOURCE)
@@ -164,11 +165,11 @@ def test_unversioned_coordination_never_prepares_or_injects_a_task(monkeypatch, 
 
 
 @pytest.mark.parametrize("status,sender,kind,report,relay", [
-    ("completed", "@leader:test", "project_completed", "Accepted final report", True),
-    ("active", "@leader:test", "project_completed", "Premature report", False),
-    ("completed", "@other:test", "project_completed", "Untrusted report", False),
+    ("completed", "@leader:test", "main_task_completed", "Accepted final report", True),
+    ("active", "@leader:test", "main_task_completed", "Premature report", False),
+    ("completed", "@other:test", "main_task_completed", "Untrusted report", False),
     ("completed", "@leader:test", "handoff", "Intermediate report", False),
-    ("completed", "@leader:test", "project_completed", "", False),
+    ("completed", "@leader:test", "main_task_completed", "", False),
 ])
 def test_api_final_report_is_relayed_only_after_canonical_validation(monkeypatch, status, sender, kind, report, relay):
     spec = importlib.util.spec_from_file_location("final_relay_plugin", SOURCE)
@@ -181,8 +182,8 @@ def test_api_final_report_is_relayed_only_after_canonical_validation(monkeypatch
     monkeypatch.setattr(plugin, "_controller_json", state)
     async def schemas(): return []
     meta = {"sender_id": sender, "room_id": "!room:test", "api_projection": True,
-        "teamharness_workflow": {"type": "PROJECT_COMPLETED", "project_id": "p"},
-        "teamharness_coordination": {"kind": kind, "project_id": "p"},
+        "teamharness_workflow": {"type": "MAIN_TASK_COMPLETED", "task_id": "p"},
+        "teamharness_coordination": {"kind": kind, "main_task_id": "p"},
         "teamharness_final_report": report}
     ctx = SimpleNamespace(request=SimpleNamespace(channel_meta=meta), extras={},
         agent=SimpleNamespace(toolkit=SimpleNamespace(get_tool_schemas=schemas)), inject_context=lambda *a,**kw:None)
@@ -210,7 +211,7 @@ def test_matrix_acceptance_and_closure_require_own_controller_receipt(monkeypatc
     async def schemas(): return []
     ctx = SimpleNamespace(request=SimpleNamespace(channel_meta={"event_id":"$event", "teamharness_matrix_coordination":True, "sender_id":"@sender:test", "agent_matrix_user_id":"@leader:test", "teamharness_coordination":event}),
         extras={}, agent=SimpleNamespace(toolkit=SimpleNamespace(get_tool_schemas=schemas)), inject_context=lambda *a, **kw:None)
-    assert asyncio.run(plugin._manager_report_context(ctx)) is forged
+    assert asyncio.run(plugin._manager_report_context(ctx)) is (forged or kind == "project_ready")
 
 
 @pytest.mark.parametrize("include_new", [False, True])

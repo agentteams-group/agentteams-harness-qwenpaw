@@ -1257,7 +1257,7 @@ def test_matrix_delayed_receipt_does_not_restart_typing_after_completion() -> No
     assert len(typing_events) >= 2
 
 
-def test_matrix_teamharness_self_trigger_bypasses_own_skip_and_mention_gate() -> None:
+def test_matrix_teamharness_retired_project_trigger_is_ignored() -> None:
     channel = _make_inbound_channel()
 
     asyncio.run(
@@ -1278,11 +1278,7 @@ def test_matrix_teamharness_self_trigger_bypasses_own_skip_and_mention_gate() ->
         ),
     )
 
-    assert len(channel.enqueued) == 1
-    payload = channel.enqueued[0]
-    assert "PROJECT_REQUESTED: req-123" in _first_text(payload)
-    assert payload["meta"]["teamharness_trigger"] is True
-    assert payload["meta"]["teamharness_trigger_type"] == "PROJECT_REQUESTED"
+    assert not channel.enqueued
 
 
 def test_matrix_teamharness_self_trigger_requires_allowlisted_type() -> None:

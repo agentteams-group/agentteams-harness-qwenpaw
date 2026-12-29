@@ -48,5 +48,5 @@ def test_recovered_managed_task_preparation_requires_current_execution(monkeypat
         prepare.assert_not_awaited()
     else:
         assert asyncio.run(plugin._manager_report_context(ctx)) is False
-        prepare.assert_awaited_once_with(ctx, {"kind":"task_assigned", "task_id":"execution-1", "main_task_id":"main", "project_id":"", "delivery_id":"assignment-1"})
+        prepare.assert_awaited_once_with(ctx, {"kind":"task_assigned", "task_id":"execution-1", "main_task_id":"main", "delivery_id":"assignment-1"})
     assert not ctx.extras

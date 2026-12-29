@@ -166,7 +166,7 @@ MATRIX_TEXT_EVENT_FALLBACK_BUDGET_BYTES = MATRIX_TEXT_EVENT_SAFE_BYTES - 1024
 MATRIX_TEXT_EVENT_ENCRYPTED_BUDGET_BYTES = 16 * 1024
 MATRIX_LONG_MESSAGE_METADATA_KEY = "com.agentteams.long_message"
 TEAMHARNESS_TRIGGER_CONTENT_KEY = "m.teamharness.trigger"
-TEAMHARNESS_SELF_TRIGGER_TYPES = frozenset({"PROJECT_REQUESTED"})
+TEAMHARNESS_SELF_TRIGGER_TYPES = frozenset()
 TEAMHARNESS_TOOL_DISPLAY_RE = re.compile(
     r"^\s*(?:[^\n:]{1,80}:\s*)?🔧\s+(?:\*\*)?[A-Za-z0-9_.-]+(?:\*\*)?",
 )
@@ -3200,7 +3200,6 @@ class AgentTeamsMatrixChannel(BaseChannel):
                 "handoff": "coordination-handoff:" + str(assignment.get("id", "")),
                 "task_assigned": "coordination-task:" + str(assignment.get("task_id", "")) + ":" + str(assignment.get("delivery_id", "")),
                 "task_submitted": "coordination-review:" + str(assignment.get("task_id", "")) + ":" + str(assignment.get("submission_id", "")),
-                "project_ready": "coordination-close:" + str(assignment.get("project_id", "")),
                 "main_task_ready": "coordination-close-task:" + str(assignment.get("main_task_id", "")),
             }.get(assignment.get("kind"))
             if (assignment.get("kind") in {"task_assigned", "task_submitted", "main_task_ready"}
@@ -3217,10 +3216,10 @@ class AgentTeamsMatrixChannel(BaseChannel):
         teamharness_self_trigger = None
         if sender_id == self._user_id:
             teamharness_self_trigger = self._teamharness_self_trigger(room_id, event)
-            if control is not None and assignment.get("kind") in {"assistant_digest", "task_persist", "handoff", "task_assigned", "task_submitted", "project_ready", "main_task_ready"}:
+            if control is not None and assignment.get("kind") in {"assistant_digest", "task_persist", "handoff", "task_assigned", "task_submitted", "main_task_ready"}:
                 # The runtime hook verifies self-addressed execution/closure
                 # against the Controller receipt and current task before inference.
-                teamharness_self_trigger = {"type": "project_ready", "kind": "coordination"}
+                teamharness_self_trigger = {"type": assignment["kind"], "kind": "coordination"}
 
         # Skip own messages early
         if sender_id == self._user_id and teamharness_self_trigger is None:
@@ -3468,7 +3467,7 @@ class AgentTeamsMatrixChannel(BaseChannel):
             content_parts.insert(0, TextContent(type=ContentType.TEXT,
                 text=triage_prompt(room_id, event.event_id, "")))
         workflow = payload["meta"]["teamharness_workflow"]
-        if control is None and isinstance(workflow, dict) and workflow.get("type") in {"MAIN_TASK_COMPLETED", "PROJECT_COMPLETED"}:
+        if control is None and isinstance(workflow, dict) and workflow.get("type") == "MAIN_TASK_COMPLETED":
             # Keep the completion's verified routing metadata out of the
             # attachment/progress batch, whose first item owns merged meta.
             payload["meta"]["teamharness_completion_session"] = f"coordination-report:{room_id}:{event.event_id}"
