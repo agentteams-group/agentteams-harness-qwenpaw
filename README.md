@@ -73,6 +73,13 @@ AgentTeams consumes this repository as a pinned `qwenpaw/` submodule, passing
 its root as the `agentteams` build context and `shared/lib` as `shared`.
 The existing environment variables and persisted `.qwenpaw` workspace contract
 are unchanged.
+
+For ordinary Matrix messages, `QWENPAW_STREAM_ITEM_TIMEOUT_S` bounds the wait
+for each native stream item (default 600 seconds). Set it above your model's
+first-content and idle timeouts. A guarded tool holding the turn lock defers
+the check. A stalled stream closes and releases the local turn for normal
+Controller recovery. The timeout does not acknowledge or discard the message.
+
 # Runtime-owned plugins
 
 The [Qwen Code bridge](plugins/qwen-code-bridge/README.md) is maintained and

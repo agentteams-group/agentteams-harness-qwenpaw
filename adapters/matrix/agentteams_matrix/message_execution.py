@@ -4,6 +4,8 @@ from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 import json
 import logging
+import math
+import os
 import time
 from uuid import uuid4
 
@@ -11,6 +13,45 @@ from task_recovery import Recovery, RecoveryConflict, RecoveryUnavailable
 from worker_matrix_delivery import confirm_bound, publish_saved
 
 log = logging.getLogger(__name__)
+
+def _stream_idle_seconds():
+    # Leave room for the SDK's first-content and idle timeouts (300s by default).
+    try:
+        value = float(os.environ.get("QWENPAW_STREAM_ITEM_TIMEOUT_S", "600"))
+        if math.isfinite(value) and value > 0:
+            return value
+    except ValueError:
+        pass
+    log.warning("Invalid QWENPAW_STREAM_ITEM_TIMEOUT_S, using 600 seconds")
+    return 600
+
+
+async def _next_item(iterator, turn, seconds):
+    # Keep the native generator in the calling task for its ContextVar tokens.
+    loop = asyncio.get_running_loop()
+    timeout = asyncio.timeout(None)
+
+    def check():
+        nonlocal timer
+        lock = turn.get("lock")
+        if lock is not None and lock.locked():
+            # A guarded tool may still be working or waiting for approval.
+            timer = loop.call_later(seconds, check)
+        else:
+            timeout.reschedule(loop.time())
+
+    timer = loop.call_later(seconds, check)
+    try:
+        async with timeout:
+            return await anext(iterator)
+    except TimeoutError as exc:
+        if not timeout.expired():
+            raise
+        log.warning("Matrix message stream idle for %ss, event_key=%s", seconds, turn["identity"]["event_key"])
+        raise TimeoutError(f"QwenPaw message stream idle for {seconds:g}s") from exc
+    finally:
+        timer.cancel()
+
 
 async def publish_nio_reply(channel, room, checkpoint, text, identity, write_checkpoint, send):
     client = channel._client
@@ -241,7 +282,13 @@ class MessageExecution:
         key = identity["event_key"]
         try:
             await asyncio.to_thread(self.matrix.message_current, identity)
-            async for item in native:
+            seconds = _stream_idle_seconds()
+            iterator = aiter(native)
+            while True:
+                try:
+                    item = await _next_item(iterator, turn, seconds)
+                except StopAsyncIteration:
+                    break
                 yield item
         finally:
             try:
