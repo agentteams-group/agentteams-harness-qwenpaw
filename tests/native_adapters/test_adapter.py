@@ -331,13 +331,14 @@ def test_plugin_does_not_patch_qwenpaw_private_runtime():
     assert "save_agent_config" not in source
 
 
-def test_planning_preload_keeps_start_contract_and_references_full_manual_skill():
+def test_planning_preload_excludes_retired_creation_and_references_manual_skill():
     from types import SimpleNamespace
     module = load_plugin()
     texts = []
     module._load_phase_skill(SimpleNamespace(inject_context=lambda text, **kw: texts.append(text)), "project-management")
     assert len(texts) == 1
-    assert "start_task" in texts[0] and "parent_task_id" in texts[0]
+    assert "start_task" not in texts[0]
+    assert "agt task-room archive" in texts[0]
     assert "start_project" not in texts[0]
     assert "Manual and Loop reference" not in texts[0]
     assert "read the complete skill" in texts[0]

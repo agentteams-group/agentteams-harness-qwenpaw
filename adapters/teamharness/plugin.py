@@ -666,7 +666,7 @@ def _sanitizer_factory(_ctx: Any, _agent_config: Any):
                         args["requesterReplyRoute"] = route
                     if coordinator:
                         args["coordinatorReplyRoute"] = coordinator
-                elif (name == "projectflow" and args.get("action") in {"start_project", "create_project", "create_quick_project"}) or (name == "taskflow" and args.get("action") == "start_task"):
+                elif name == "projectflow" and args.get("action") in {"start_project", "create_project", "create_quick_project"}:
                     if isinstance(args.get("payload"), dict):
                         if route:
                             args["payload"]["requesterReplyRoute"] = route
@@ -1236,7 +1236,8 @@ def _load_phase_skill(ctx: Any, name: str) -> None:
     if path.is_file():
         text = path.read_text(encoding="utf-8")
         if name == "project-management":
-            text = text.partition("## Project Files")[0]
+            # Older Core bundles include obsolete main-task creation instructions.
+            text = text.partition("## Default: one main Task")[0].partition("## Project Files")[0]
             text += "\nFor manual planning or Loop iteration, read the complete skill at " + str(path) + ".\n"
         ctx.inject_context("The builtin " + name + " phase instructions are already loaded for this turn; do not reread them.\n" + text, source="teamharness_preloaded_skill")
 
@@ -1480,12 +1481,12 @@ async def _manager_report_context(ctx: Any) -> bool:
                 )
                 return False
             ctx.inject_context(
-                "Your coordination events are delivered by the Controller. For a finite plan with known execution specs, "
-                "use taskflow start_task with taskId, original spec, and tasks containing execution specs, assignees and dependencies. Do not create a Project for ordinary team tasks. Create a Project only when the user explicitly asks; automatic cross-team Project creation is not supported yet. "
+                "Use the Task tool for new work. Plan an existing registered main Task with action plan. "
+                "Only create a Project when the user explicitly asks. "
                 "Accept checked results; the task system dispatches newly ready leaves. Only scoped control notifications "
                 "wake Agents; progress messages do not. Do not send duplicate assignments or poll for progress. "
                 "For an automatic finite task_submitted, check and accept or return only this submission, then end this turn. "
-                "For main-task plans the Controller sends main_task_ready after all subtasks are accepted; call taskflow complete_task with taskId and report then. For legacy Project plans it sends project_ready. Only on project_ready, "
+                "For existing legacy main-task plans the Controller sends main_task_ready after all subtasks are accepted; call taskflow complete_task with taskId and report then. For legacy Project plans it sends project_ready. Only on project_ready, "
                 "verify the whole request and call complete_project with projectId and report (your concise final "
                 "user report). This closes coordinating parents, saves the report and notifies the requester in one operation. "
                 "For manual DAG or Loop plans, continue your existing iteration/delegation protocol after acceptance; "
