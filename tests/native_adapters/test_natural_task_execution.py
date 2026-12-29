@@ -18,7 +18,7 @@ def execution():
         HARNESS / 'adapters/matrix/agentteams_matrix/task_execution.py')
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    task = {'task_id': 'T', 'room_id': '!task:test', 'status': 'in_progress',
+    task = {'task_id': 'T', 'task_plan_id': 'plan', 'room_id': '!task:test', 'status': 'in_progress',
             'execution': {'runtime': 'qwenpaw', 'process_id': 'own-process',
                 'instance_id': 'container/start', 'generation': 1, 'state': 'active',
                 'checkpoint': {'version': 1}}}
@@ -37,6 +37,14 @@ def execution():
     identity = {'task_id': 'T', 'team_id': 'team', 'generation': 1,
                 'instance_id': 'container/start', 'process_id': 'own-process'}
     return run, task, identity, authority, channel
+
+
+def test_recovery_does_not_claim_unplanned_legacy_entries(execution):
+    run, task, _, authority, channel = execution
+    del task['task_plan_id']
+    authority.claim = lambda *_: pytest.fail("legacy task claimed")
+    asyncio.run(run.recover())
+    channel.enqueue_recovered_task.assert_not_awaited()
 
 
 def test_recovered_native_metadata_binds_the_actual_sending_worker(execution):

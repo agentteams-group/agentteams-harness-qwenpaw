@@ -200,6 +200,8 @@ class TaskExecution:
                     raise RecoveryConflict("Task notification differs from its accepted assignment")
             snapshot = await asyncio.to_thread(self.recovery.discover)
             for entry in snapshot["tasks"]:
+                if not entry["task"].get("task_plan_id"):
+                    continue
                 task_id, team = entry["task"]["task_id"], entry["team_id"]
                 if (only_task is not None and task_id != only_task) or (source and team != source["work"]["team_id"]):
                     continue
@@ -310,7 +312,7 @@ class TaskExecution:
             cp = task["execution"].get("checkpoint") or {}
             if task["status"] not in {"submitted", "completed"} or not (task.get("result_path") or cp.get("result")):
                 raise RuntimeError("Task turn ended without a durable result")
-            # submit_task can end native inference without a final message.
+            # A verified submit can end native inference without a final message.
             # prepare_reply verifies and reads the authoritative stored report.
         saved, text = await asyncio.to_thread(self.recovery.prepare_reply, identity["task_id"], identity["team_id"], text)
         cp = saved["execution"]["checkpoint"]

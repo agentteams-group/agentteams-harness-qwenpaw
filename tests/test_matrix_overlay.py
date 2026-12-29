@@ -1521,7 +1521,7 @@ def test_handoff_uses_verified_receipt_at_enqueue(monkeypatch, legacy, stale, ma
         wire["input"] = [{"content": [{"text": "unverified wire input"}]}]
     event.source["content"]["org.agentteams.coordination"] = wire
     receipt = {
-        "status": "completed", "native_id": "matrix:" + ("$old" if stale else event.event_id),
+        "protocol": "task/v1", "status": "completed", "native_id": "matrix:" + ("$old" if stale else event.event_id),
         "room_id": room.room_id, "actor": event.sender, "recipient": channel._user_id,
         "control": {
             "session_id": session,

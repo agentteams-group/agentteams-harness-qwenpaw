@@ -158,60 +158,19 @@ def test_native_task_run_binding_stays_out_of_model_history(monkeypatch, as_json
     assert decode(call.input) == public_args
 
 
-@pytest.mark.parametrize("synced,notified,stopped", [(True, True, True), (False, True, False), (True, False, False)])
-def test_api_worker_ends_after_durable_submission(monkeypatch, synced, notified, stopped):
-    module = load_plugin()
-    import json
-    monkeypatch.setitem(sys.modules, "agentscope.middleware", types.SimpleNamespace(MiddlewareBase=object))
-    monkeypatch.setitem(sys.modules, "agentscope.message", types.SimpleNamespace(Msg=lambda **kw: types.SimpleNamespace(**kw)))
-    module._execution_task.set("task-1")
-    middleware = module._sanitizer_factory(None, None)
-    saved = []
-    agent = types.SimpleNamespace(name="worker", state=types.SimpleNamespace(append_context=lambda *a: saved.append(a)))
-    async def tool(**kwargs):
-        yield types.SimpleNamespace(content=[types.SimpleNamespace(text=json.dumps({
-            "ok": True, "synced": synced, "task": {"task_id": "task-1", "status": "submitted"},
-            "notification": {"sent": notified}}))])
-    async def model(**kwargs):
-        yield {"model_called": True}
-    async def run():
-        call = types.SimpleNamespace(name="teamharness__taskflow", input={"action": "submit_task"})
-        async for _ in middleware.on_acting(agent, {"tool_call": call}, tool): pass
-        return [x async for x in middleware.on_reasoning(agent, {}, model)]
-    result = asyncio.run(run())
-    assert bool(saved) is stopped
-    assert (isinstance(result[0], dict) and result[0].get("model_called") is True) is (not stopped)
-
-
-@pytest.mark.parametrize("change,stopped", [({}, True), ({"synced": False}, False),
-    ({"accepted": False}, False), ({"nodeStatus": "revision"}, False),
-    ({"submissionId": "old"}, False), ({"taskId": "other"}, False),
-    ({"dispatch": {"ok": False}}, False), ({"dispatch": {}}, False)])
-def test_api_review_ends_only_after_matching_durable_acceptance(monkeypatch, change, stopped):
-    import json
+@pytest.mark.parametrize("name", ["teamharness__taskflow", "mcp__teamharness__taskflow"])
+def test_cached_retired_tool_never_executes(monkeypatch, name):
     module = load_plugin()
     monkeypatch.setitem(sys.modules, "agentscope.middleware", types.SimpleNamespace(MiddlewareBase=object))
-    monkeypatch.setitem(sys.modules, "agentscope.message", types.SimpleNamespace(Msg=lambda **kw: types.SimpleNamespace(**kw)))
-    token = module._review_task.set(("t1", "s1"))
+    monkeypatch.setitem(sys.modules, "agentscope.tool", types.SimpleNamespace(ToolResponse=types.SimpleNamespace))
     middleware = module._sanitizer_factory(None, None)
-    saved = []
-    agent = types.SimpleNamespace(name="leader", state=types.SimpleNamespace(append_context=lambda *a: saved.append(a)))
-    receipt = {"ok": True, "synced": True, "accepted": True, "nodeStatus": "completed",
-        "taskId": "t1", "submissionId": "s1", "dispatch": {"ok": True}, **change}
-    async def tool(**kwargs):
-        yield types.SimpleNamespace(content=[{"type": "text", "text": json.dumps(receipt)}])
-    async def model(**kwargs):
-        yield {"model_called": True}
     async def run():
-        call = types.SimpleNamespace(name="teamharness__projectflow", input=json.dumps({"action": "accept_task_result"}))
-        async for _ in middleware.on_acting(agent, {"tool_call": call}, tool): pass
-        return [x async for x in middleware.on_reasoning(agent, {}, model)]
-    try:
-        result = asyncio.run(run())
-        assert bool(saved) is stopped
-        assert (isinstance(result[0], dict) and result[0].get("model_called") is True) is (not stopped)
-    finally:
-        module._review_task.reset(token)
+        call = types.SimpleNamespace(name=name, input={})
+        return [r async for r in middleware.on_acting(None, {"tool_call": call}, pytest.fail)]
+    [result] = asyncio.run(run())
+    assert result.state == "error"
+    assert not middleware._finished_phase_receipt
+
 
 
 def test_api_approval_projection_tracks_the_real_resolution(monkeypatch):
@@ -304,6 +263,15 @@ def test_coordination_short_circuit_uses_structured_keyword_message(monkeypatch)
     result = asyncio.run(manager_hook.run(object()))
     assert result.action == "short_circuit" and result.payload.role == "assistant"
 
+    async def proceed(_ctx): return False
+    names = ["teamharness__task", "mcp__teamharness__taskflow", "teamharness__taskflow", "read_file"]
+    async def schemas(): return [{"function": {"name": name}} for name in names]
+    async def remove(name): names.remove(name)
+    monkeypatch.setattr(module, "_manager_report_context", proceed)
+    toolkit = SimpleNamespace(get_tool_schemas=schemas, remove_tool=remove)
+    asyncio.run(manager_hook.run(SimpleNamespace(agent=SimpleNamespace(toolkit=toolkit))))
+    assert names == ["teamharness__task", "read_file"]
+
 
 def test_middleware_preserves_requester_route_in_json_tool_input(monkeypatch):
     import json
@@ -331,17 +299,23 @@ def test_plugin_does_not_patch_qwenpaw_private_runtime():
     assert "save_agent_config" not in source
 
 
-def test_planning_preload_keeps_start_contract_and_references_full_manual_skill():
-    from types import SimpleNamespace
+@pytest.mark.parametrize("role", ["worker", "standalone", "remote-member", "leader", "manager"])
+def test_task_preload_uses_core_worker_sections_when_available(monkeypatch, role):
     module = load_plugin()
+    monkeypatch.setenv("AGENTTEAMS_AGENT_ROLE", role)
+    cli = module._native_module().task_cli
     texts = []
-    module._load_phase_skill(SimpleNamespace(inject_context=lambda text, **kw: texts.append(text)), "project-management")
-    assert len(texts) == 1
-    assert "start_task" in texts[0] and "parent_task_id" in texts[0]
-    assert "start_project" not in texts[0]
-    assert "Manual and Loop reference" not in texts[0]
-    assert "read the complete skill" in texts[0]
-    assert len(texts[0]) < len((module.ASSET_DIR / "skills/team/project-management/SKILL.md").read_text()) / 2
+    ctx = types.SimpleNamespace(inject_context=lambda text, **kw: texts.append(text))
+    module._load_phase_skill(ctx, "task-management")
+    assert "## Execute as Worker" in texts[0] and "## Read artifacts" in texts[0]
+    if hasattr(cli, "worker_instructions") and role in {"worker", "standalone", "remote-member"}:
+        assert "## Manager intake" not in texts[0] and "## Review as Leader" not in texts[0]
+        assert "## Plan as Leader" not in texts[0] and "## Complete as Leader" not in texts[0]
+    else:
+        assert "## Manager intake" in texts[0]
+    monkeypatch.delattr(cli, "worker_instructions", raising=False)
+    module._load_phase_skill(ctx, "task-management")
+    assert "## Manager intake" in texts[-1]
 
 
 def test_task_cli_receipt_is_injected_only_for_final_success_and_current_task(monkeypatch):

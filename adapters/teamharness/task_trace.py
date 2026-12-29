@@ -28,7 +28,7 @@ derived from ``shared/tasks/*/meta.json`` records in the room, without requiring
 the worker's local copy of ``shared/projects/<project_id>/meta.json`` to be
 present.  ``assigned`` and ``in_progress`` tasks are then matched by
 ``project_id + room_id + assigned_to + status`` so the ACK/work/submit turn's
-entry span is tagged before ``submit_task`` flips status to ``submitted``.
+entry span is tagged before ``submit`` flips status to ``submitted``.
 After submit, the room can still be tagged with ``agentteams.project.id`` but
 not ``agentteams.task.id``.
 
@@ -131,7 +131,7 @@ ATTR_AGENTTEAMS_PROJECT_ID = "agentteams.project.id"
 # Trace root span created by loongsuite-instrumentation-qwenpaw per user turn.
 ENTRY_SPAN_NAME = "enter_ai_application_system"
 
-# assigned: ACK turn (before ack_task); in_progress: work/submit turns.
+# assigned: before begin; in_progress: work/submit turns.
 _ACTIVE_STATUSES = frozenset({"assigned", "in_progress"})
 
 _CACHE_TTL = 0.0  # retained for API compatibility; entry spans always re-scan meta.json
@@ -487,7 +487,7 @@ class AgentTeamsTaskSpanProcessor:
     """OTel SpanProcessor that tags the per-turn entry span with the AgentTeams task.
 
     Each entry span reads current ``shared/tasks/*/meta.json`` state.  This
-    keeps submit/cancel transitions authoritative without relying on taskflow
+    keeps submit/cancel transitions authoritative without relying on Task
     tool results to invalidate a local cache.
     """
 
