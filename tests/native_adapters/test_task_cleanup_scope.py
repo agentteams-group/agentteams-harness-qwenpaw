@@ -1,10 +1,9 @@
-"""An ACK authorizes cleanup only inside that mutable assignment's outputs."""
+"""Task begin authorizes cleanup only inside that mutable assignment's outputs."""
 
 from adapter_fixture import HARNESS
 
 import asyncio
 import importlib.util
-import json
 from pathlib import Path
 import sys
 from types import SimpleNamespace
@@ -24,17 +23,11 @@ def cleanup(tmp_path, monkeypatch):
         PermissionBehavior=SimpleNamespace(ALLOW="allow", DENY="deny"),
         PermissionDecision=lambda behavior,message: SimpleNamespace(behavior=behavior,message=message)))
     root = tmp_path / "tasks/t1"; root.mkdir(parents=True)
+    monkeypatch.setitem(sys.modules, "qwenpaw.config.context", SimpleNamespace(get_tool_base_dir=lambda: root))
     state = {"task_id": "t1", "status": "in_progress", "assigned_to": "@worker:test", "notifyTxn": "d1"}
     monkeypatch.setattr(plugin, "_controller_json", lambda path: dict(state))
     middleware = plugin._sanitizer_factory(None, None)
-    async def ack(**kw):
-        yield SimpleNamespace(content=[{"type": "text", "text": json.dumps({
-            "ok": True, "synced": True, "task": state,
-            "taskDirectory": str(root)})}])
-    async def run_ack():
-        call = SimpleNamespace(name="teamharness__taskflow", input=json.dumps({"action":"ack_task"}))
-        async for _ in middleware.on_acting(None, {"tool_call": call}, ack): pass
-    asyncio.run(run_ack())
+    plugin._ack_scope.set(("t1", root, state["assigned_to"], state["notifyTxn"]))
     async def decision(command):
         async def native(**kw): return SimpleNamespace(behavior="ask")
         return await middleware.on_check_permission(None, {"tool_call":SimpleNamespace(name="execute_shell_command"), "tool_input":{"command":command}}, native)

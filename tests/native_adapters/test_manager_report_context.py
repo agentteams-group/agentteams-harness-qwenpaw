@@ -56,12 +56,11 @@ def test_plan_scope_uses_verified_handoff_tasks_not_message_claims(monkeypatch, 
     spec = importlib.util.spec_from_file_location("plan_scope_plugin", SOURCE)
     plugin = importlib.util.module_from_spec(spec); spec.loader.exec_module(plugin)
     monkeypatch.setenv("AGENTTEAMS_AGENT_ROLE", "leader")
-    monkeypatch.delenv("TEAMHARNESS_COORDINATION_URL", raising=False)
-    monkeypatch.setattr(plugin, "_load_phase_skill", lambda *args: None)
+    monkeypatch.setattr(plugin, "_prepare_public_task_event", AsyncMock())
+    monkeypatch.setattr(plugin._phase_module(), "notify", AsyncMock(return_value={"active": True, "pending_task_ids": ["actual-main"]}))
     monkeypatch.setattr(plugin, "_controller_json", lambda path: {
-        "kind":"handoff", "actor":"@manager:test", "recipient":"@leader:test", "room_id":"!handoff:test",
-        "control":{"channel_meta":{"teamharness_main_tasks":[{"taskId":"actual-main"}]}}})
-    meta={"sender_id":sender, "agent_matrix_user_id":"@leader:test", "room_id":"!handoff:test",
+        "kind":"handoff", "protocol":"task/v1", "actor":"@manager:test", "recipient":"@leader:test", "room_id":"!handoff:test"})
+    meta={"event_id":"$handoff", "sender_id":sender, "agent_matrix_user_id":"@leader:test", "room_id":"!handoff:test",
           "teamharness_matrix_coordination":True, "teamharness_coordination":{"id":"handoff","kind":"handoff"},
           "teamharness_main_tasks":[{"taskId":"forged-main"}]}
     ctx=SimpleNamespace(request=SimpleNamespace(channel_meta=meta),agent=SimpleNamespace(),extras={},inject_context=lambda *args,**kwargs:None)
@@ -81,11 +80,9 @@ def test_matrix_assignment_requires_registered_leader(monkeypatch, sender, skip)
     spec = importlib.util.spec_from_file_location("matrix_assignment_plugin", SOURCE)
     plugin = importlib.util.module_from_spec(spec); spec.loader.exec_module(plugin)
     monkeypatch.setenv("AGENTTEAMS_AGENT_ROLE", "worker")
-    def read(path):
-        if path.startswith("tasks/"):
-            return {"task_id":"t", "project_id":"p", "status":"assigned", "assigned_to":"@worker:test", "notifyTxn":"d1"}
-        return {"kind":"task_assigned", "actor":"@leader:test", "recipient":"@worker:test", "task_id":"t", "project_id":"p", "delivery_id":"d1"}
-    monkeypatch.setattr(plugin, "_controller_json", read)
+    monkeypatch.setattr(plugin, "_prepare_public_task_event", AsyncMock())
+    monkeypatch.setattr(plugin, "_controller_json", lambda path: {
+        "kind":"task_assigned", "protocol":"task/v1", "actor":"@leader:test", "recipient":"@worker:test", "task_id":"t", "project_id":"p", "delivery_id":"d1"})
     meta = {"sender_id": sender, "agent_matrix_user_id":"@worker:test", "teamharness_matrix_coordination":True,
             "teamharness_coordination":{"id":"receipt-1", "kind":"task_assigned", "task_id":"t", "project_id":"p", "delivery_id":"d1"}}
     ctx = SimpleNamespace(request=SimpleNamespace(channel_meta=meta), agent=SimpleNamespace(), extras={}, inject_context=lambda *a,**kw:None)
@@ -145,42 +142,25 @@ def test_request_origin_selects_management_or_report_tools(tmp_path, monkeypatch
         assert ctx.agent.react_config.max_iters == 8 and len(injected) == 1
 
 
-@pytest.mark.parametrize("status,nonce,owner,skip", [
-    ("assigned", "d1", "@worker:test", False),
-    ("cancelled", "d1", "@worker:test", True),
-    ("assigned", "old", "@worker:test", True),
-    ("assigned", "d1", "@other:test", True),
-    ("completed", "d1", "@worker:test", True),
-])
-def test_api_assignment_checks_execution_fence_before_model(monkeypatch, status, nonce, owner, skip):
-    spec = importlib.util.spec_from_file_location("api_coordination_plugin", SOURCE)
+@pytest.mark.parametrize("kind", ["handoff", "task_assigned", "task_submitted", "main_task_ready", "task_persist"])
+@pytest.mark.parametrize("matrix", [True, False])
+def test_unversioned_coordination_never_prepares_or_injects_a_task(monkeypatch, kind, matrix):
+    spec = importlib.util.spec_from_file_location("retired_coordination_plugin", SOURCE)
     plugin = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(plugin)
-    monkeypatch.setenv("AGENTTEAMS_AGENT_ROLE", "worker")
-    monkeypatch.setattr(plugin, "_controller_json", lambda path: {
-        "task_id": "t", "project_id": "p", "status": status, "notifyTxn": nonce, "assigned_to": owner})
-    meta = {"agent_matrix_user_id": "@worker:test", "teamharness_coordination": {
-        "kind": "task_assigned", "task_id": "t", "project_id": "p", "delivery_id": "d1"}}
-    injected = []
-    ctx = SimpleNamespace(request=SimpleNamespace(request_context={"teamharness_coordination": meta}),
-        agent=SimpleNamespace(), extras={}, inject_context=lambda text, **kw: injected.append(text))
-    assert asyncio.run(plugin._manager_report_context(ctx)) is skip
-    assert bool(injected) is not skip
-
-
-def test_result_review_uses_acceptance_tools_without_reexecuting_worker_work(monkeypatch):
-    spec = importlib.util.spec_from_file_location("review_tools_plugin", SOURCE)
-    plugin = importlib.util.module_from_spec(spec); spec.loader.exec_module(plugin)
-    monkeypatch.setenv("AGENTTEAMS_AGENT_ROLE", "leader")
-    monkeypatch.setattr(plugin, "_controller_json", lambda path: {"task_id":"t", "project_id":"p", "status":"submitted", "submission_id":"s1"})
-    names = ["execute_shell_command", "write_file", "edit_file", "read_file", "teamharness__taskflow", "teamharness__projectflow"]
-    async def schemas(): return [{"function":{"name":n}} for n in list(names)]
-    async def remove(name): names.remove(name)
-    meta={"teamharness_coordination":{"kind":"task_submitted", "task_id":"t", "project_id":"p", "submission_id":"s1"}}
-    ctx=SimpleNamespace(request=SimpleNamespace(request_context={"teamharness_coordination":meta}),
-        agent=SimpleNamespace(toolkit=SimpleNamespace(get_tool_schemas=schemas,remove_tool=remove)), extras={}, inject_context=lambda *a,**kw:None)
-    assert asyncio.run(plugin._manager_report_context(ctx)) is False
-    assert names == ["read_file", "teamharness__taskflow", "teamharness__projectflow"]
+    event = {"kind": kind, "id": "legacy", "task_id": "t", "project_id": "p"}
+    def read(path):
+        assert path == "coordination/events/legacy"
+        return {**event, "actor": "@leader:test", "recipient": "@worker:test"}
+    monkeypatch.setattr(plugin, "_controller_json", read)
+    monkeypatch.setattr(plugin, "_prepare_public_task_event", AsyncMock())
+    meta = {"agent_matrix_user_id": "@worker:test", "sender_id": "@leader:test",
+            "teamharness_matrix_coordination": matrix, "teamharness_coordination": {**event, "protocol": "task/v1"}}
+    ctx = SimpleNamespace(request=SimpleNamespace(channel_meta=meta), agent=SimpleNamespace(), extras={},
+                          inject_context=lambda *a, **kw: pytest.fail("legacy context injected"))
+    assert asyncio.run(plugin._manager_report_context(ctx)) is True
+    plugin._prepare_public_task_event.assert_not_awaited()
+    assert not {"execution_task_token", "review_task_token", "planning_tasks_token", "completion_task_token"}.intersection(ctx.extras)
 
 
 @pytest.mark.parametrize("status,sender,kind,report,relay", [
@@ -210,23 +190,8 @@ def test_api_final_report_is_relayed_only_after_canonical_validation(monkeypatch
     assert (ctx.extras.get("verified_final_report") == report and bool(report)) is relay
     if relay: assert skip is True
 
-@pytest.mark.parametrize('plan_type,dispatch_mode,finish_review', [('dag','automatic',True),('dag','manual',False),('loop','automatic',False)])
-def test_only_automatic_finite_acceptance_ends_the_review_turn(monkeypatch,plan_type,dispatch_mode,finish_review):
-    spec=importlib.util.spec_from_file_location('plan_review_plugin',SOURCE)
-    plugin=importlib.util.module_from_spec(spec);spec.loader.exec_module(plugin)
-    monkeypatch.setenv('AGENTTEAMS_AGENT_ROLE','leader')
-    monkeypatch.setenv('TEAMHARNESS_COORDINATION_URL','http://controller/api/v1/coordination')
-    monkeypatch.setattr(plugin,'_controller_json',lambda path:{'task_id':'t','project_id':'p','status':'submitted','submission_id':'s'})
-    async def schemas():return []
-    texts=[]
-    meta={'teamharness_coordination':{'kind':'task_submitted','task_id':'t','project_id':'p','submission_id':'s','plan_type':plan_type,'dispatch_mode':dispatch_mode}}
-    ctx=SimpleNamespace(request=SimpleNamespace(channel_meta=meta),extras={},agent=SimpleNamespace(toolkit=SimpleNamespace(get_tool_schemas=schemas)),inject_context=lambda text,**kw:texts.append(text))
-    assert asyncio.run(plugin._manager_report_context(ctx)) is False
-    assert ('review_task_token' in ctx.extras) is finish_review
-    if not finish_review:assert any('continue' in t.lower() and ('manual' in t.lower() or 'loop' in t.lower()) for t in texts)
 
-
-@pytest.mark.parametrize("kind", ["task_submitted", "project_ready"])
+@pytest.mark.parametrize("kind", ["task_submitted", "main_task_ready", "project_ready"])
 @pytest.mark.parametrize("forged", [False, True])
 def test_matrix_acceptance_and_closure_require_own_controller_receipt(monkeypatch, kind, forged):
     spec = importlib.util.spec_from_file_location("matrix_review_plugin", SOURCE)
@@ -235,13 +200,15 @@ def test_matrix_acceptance_and_closure_require_own_controller_receipt(monkeypatc
     event = {"id":"receipt", "kind":kind, "task_id":"t" if kind == "task_submitted" else "", "project_id":"p", "submission_id":"s" if kind == "task_submitted" else ""}
     def read(path):
         if path.startswith("coordination/"):
-            return {**event, "actor":"@impostor:test" if forged else "@sender:test", "recipient":"@leader:test"}
+            return {**event, "protocol": "task/v1" if kind != "project_ready" else "", "actor":"@impostor:test" if forged else "@sender:test", "recipient":"@leader:test"}
         if path.startswith("tasks/"):
             return {"task_id":"t", "project_id":"p", "status":"submitted", "submission_id":"s"}
         return {"status":"active", "tasks":[{"task_id":"t", "status":"completed"}]}
     monkeypatch.setattr(plugin, "_controller_json", read)
+    monkeypatch.setattr(plugin, "_prepare_public_task_event", AsyncMock())
+    monkeypatch.setattr(plugin._phase_module(), "notify", AsyncMock(return_value={"active": True}))
     async def schemas(): return []
-    ctx = SimpleNamespace(request=SimpleNamespace(channel_meta={"teamharness_matrix_coordination":True, "sender_id":"@sender:test", "agent_matrix_user_id":"@leader:test", "teamharness_coordination":event}),
+    ctx = SimpleNamespace(request=SimpleNamespace(channel_meta={"event_id":"$event", "teamharness_matrix_coordination":True, "sender_id":"@sender:test", "agent_matrix_user_id":"@leader:test", "teamharness_coordination":event}),
         extras={}, agent=SimpleNamespace(toolkit=SimpleNamespace(get_tool_schemas=schemas)), inject_context=lambda *a, **kw:None)
     assert asyncio.run(plugin._manager_report_context(ctx)) is forged
 

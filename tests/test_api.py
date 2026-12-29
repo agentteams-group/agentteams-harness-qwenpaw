@@ -119,7 +119,7 @@ class _ApiHandler(BaseHTTPRequestHandler):
                 type(self).mcp_tools_unavailable -= 1
                 self._reply(503, {"detail": "driver not active yet"})
                 return
-            self._reply(200, [{"name": "taskflow", "enabled": True}])
+            self._reply(200, [{"name": "task", "enabled": True}])
             return
         if self.path == "/api/mcp":
             self._reply(200, list(type(self).mcp.values()))
@@ -513,7 +513,7 @@ def test_list_mcp_tools_activates_driver_through_public_api(api_url):
     client = QwenPawApiClient(api_url)
 
     assert client.list_mcp_tools("teamharness") == [
-        {"name": "taskflow", "enabled": True},
+        {"name": "task", "enabled": True},
     ]
 
 
@@ -525,7 +525,7 @@ def test_wait_for_mcp_tools_retries_until_driver_is_active(api_url):
         "teamharness",
         timeout=1,
         interval=0.01,
-    ) == [{"name": "taskflow", "enabled": True}]
+    ) == [{"name": "task", "enabled": True}]
 
 
 def test_wait_for_mcp_tools_absorbs_slow_driver_activation(api_url, monkeypatch):
@@ -545,7 +545,7 @@ def test_wait_for_mcp_tools_absorbs_slow_driver_activation(api_url, monkeypatch)
     monkeypatch.setattr("qwenpaw_worker.api.time.sleep", lambda *_args: None)
 
     assert client.wait_for_mcp_tools("teamharness") == [
-        {"name": "taskflow", "enabled": True},
+        {"name": "task", "enabled": True},
     ]
 
 

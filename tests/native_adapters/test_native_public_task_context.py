@@ -96,7 +96,12 @@ class NativePublicContextTest(unittest.TestCase):
                 self.assertEqual("execute_shell_command" in names, kind == "task_assigned")
                 for name in ("run_tool_batch", "workerflow__worker_agentflow", "read_file"):
                     self.assertEqual(name in names, kind == "task_assigned")
-                self.assertTrue(any("# Task Collaboration" in text for text in texts))
+                if kind == "task_assigned":
+                    self.assertTrue(any("## Execute as Worker" in text and "## Read artifacts" in text for text in texts))
+                    if hasattr(plugin._native_module().task_cli, "worker_instructions"):
+                        self.assertFalse(any("## Manager intake" in text or "## Review as Leader" in text for text in texts))
+                else:
+                    self.assertTrue(any("# Task Collaboration" in text for text in texts))
                 if kind == "task_assigned": self.assertEqual(plugin._ack_scope.get()[2], "canonical-cr")
                 elif kind == "task_submitted": self.assertEqual(plugin._review_task.get(), ("t1", "s1"))
                 elif kind == "main_task_ready": self.assertEqual(plugin._completion_task.get(), "main")

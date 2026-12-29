@@ -52,7 +52,7 @@ desired:
     provider: agentteams-gateway
     model: qwen-max
   mcpServers:
-    taskflow:
+    teamharness:
       command: python3
       args: ["server.py"]
   channelPolicy:
@@ -90,7 +90,7 @@ credentials:
         "sha256:abc",
     )
     assert config.model["model"] == "qwen-max"
-    assert config.mcp_servers["taskflow"]["command"] == "python3"
+    assert config.mcp_servers["teamharness"]["command"] == "python3"
     assert config.channel_policy["allowedChannels"] == ["matrix"]
     assert config.team_members == [
         {
@@ -399,7 +399,7 @@ def test_runtime_config_change_detection_includes_model_mcp_and_channel_policy(t
             "metadata": {"generation": "1"},
             "desired": {
                 "model": {"provider": "agentteams-gateway", "model": "qwen-max"},
-                "mcpServers": {"taskflow": {"command": "python3"}},
+                "mcpServers": {"teamharness": {"command": "python3"}},
                 "channelPolicy": {"allowedChannels": ["matrix"]},
             },
         },
@@ -410,7 +410,7 @@ def test_runtime_config_change_detection_includes_model_mcp_and_channel_policy(t
             "metadata": {"generation": "1"},
             "desired": {
                 "model": {"provider": "agentteams-gateway", "model": "qwen-plus"},
-                "mcpServers": {"taskflow": {"command": "python3"}},
+                "mcpServers": {"teamharness": {"command": "python3"}},
                 "channelPolicy": {"allowedChannels": ["matrix"]},
             },
         },
@@ -421,7 +421,7 @@ def test_runtime_config_change_detection_includes_model_mcp_and_channel_policy(t
             "metadata": {"generation": "1"},
             "desired": {
                 "model": {"provider": "agentteams-gateway", "model": "qwen-max"},
-                "mcpServers": {"taskflow": {"command": "python3"}},
+                "mcpServers": {"teamharness": {"command": "python3"}},
                 "channelPolicy": {"allowedChannels": ["matrix"]},
             },
         },

@@ -247,8 +247,6 @@ def _sanitizer_factory(_ctx: Any, _agent_config: Any):
         return receipts.select_creation_source(sources, input_id, related_inputs)
 
     class TeamHarnessSanitizer(MiddlewareBase):
-        _submitted_task = ""
-        _accepted_task = ""
         _task_scope = None
         _finished_phase_receipt = ""
         _finished_phase_display = "NO_REPLY"
@@ -509,25 +507,19 @@ def _sanitizer_factory(_ctx: Any, _agent_config: Any):
                 agent.state.append_context(agent.name, fact.content)
                 yield Msg(name=agent.name, role="assistant", content=[{"type": "text", "text": "NO_REPLY"}])
                 return
-            if self._finished_phase_receipt or self._submitted_task or self._accepted_task:
+            if self._finished_phase_receipt:
                 from agentscope.message import Msg
+                from agentscope.event import TextBlockStartEvent, TextBlockDeltaEvent, TextBlockEndEvent
+                from uuid import uuid4
                 message = Msg(name=agent.name, role="assistant", content=[{
-                    "type": "text", "text": self._finished_phase_receipt or (f"Task {self._submitted_task} result submitted; awaiting acceptance."
-                        if self._submitted_task else f"Task {self._accepted_task} accepted; the task system handles downstream coordination.")}])
+                    "type": "text", "text": self._finished_phase_receipt}])
                 agent.state.append_context(agent.name, message.content)
-                if not self._finished_phase_receipt:
-                    yield message
-                    return
                 visible = self._finished_phase_display
-                # QwenPaw's channel converter consumes native text-block events,
-                # not the final Msg alone. Emit the saved callback, without a model call.
-                if self._finished_phase_receipt:
-                    from agentscope.event import TextBlockStartEvent, TextBlockDeltaEvent, TextBlockEndEvent
-                    from uuid import uuid4
-                    block = uuid4().hex
-                    yield TextBlockStartEvent(reply_id=agent.state.reply_id, block_id=block)
-                    yield TextBlockDeltaEvent(reply_id=agent.state.reply_id, block_id=block, delta=visible)
-                    yield TextBlockEndEvent(reply_id=agent.state.reply_id, block_id=block, text=visible)
+                # The channel converter consumes native text-block events before the final Msg.
+                block = uuid4().hex
+                yield TextBlockStartEvent(reply_id=agent.state.reply_id, block_id=block)
+                yield TextBlockDeltaEvent(reply_id=agent.state.reply_id, block_id=block, delta=visible)
+                yield TextBlockEndEvent(reply_id=agent.state.reply_id, block_id=block, text=visible)
                 yield Msg(name=agent.name, role="assistant", content=[{"type": "text", "text": visible}])
                 return
             if (_phase_retry.get() or {}).get("failed"):
@@ -652,6 +644,10 @@ def _sanitizer_factory(_ctx: Any, _agent_config: Any):
             route = _requester_route.get()
             coordinator = _coordinator_route.get()
             name = str(getattr(call, "name", "")).split("__")[-1]
+            if name.lower() == "taskflow":
+                from agentscope.tool import ToolResponse
+                yield ToolResponse(state="error", content=[{"type": "text", "text": "Use the public Task tool."}])
+                return
             if (_ctx is not None and getattr(call, "name", "") in {"mcp__teamharness__message", "teamharness__message"}
                     and isinstance(args, dict)):
                 meta = _request_meta(getattr(_ctx, "request", None))
@@ -767,41 +763,6 @@ def _sanitizer_factory(_ctx: Any, _agent_config: Any):
                     self._inject_task_receipt(item, "task", args, creation_source, related_sources)
                 if getattr(call, "name", "") == "execute_shell_command" and (_execution_task.get() or _completion_task.get() or _planning_tasks.get() or _review_task.get() or creation_source):
                     self._inject_task_receipt(item, name, args, creation_source, related_sources)
-                if name in {"projectflow", "taskflow"} and args.get("action") == "accept_task_result" and _review_task.get():
-                    for block in getattr(item, "content", []):
-                        text = block.get("text", "") if isinstance(block, dict) else getattr(block, "text", "")
-                        try:
-                            result = json.loads(text)
-                        except (TypeError, ValueError):
-                            continue
-                        if (isinstance(result, dict) and result.get("ok") is True and result.get("synced") is True
-                                and result.get("accepted") is True and result.get("nodeStatus") == "completed"
-                                and (result.get("taskId"), result.get("submissionId")) == _review_task.get()
-                                and (result.get("dispatch") or {}).get("ok") is True):
-                            self._accepted_task = result["taskId"]
-                if name == "taskflow" and args.get("action") in {"ack_task", "submit_task"}:
-                    for block in getattr(item, "content", []):
-                        text = block.get("text", "") if isinstance(block, dict) else getattr(block, "text", "")
-                        try:
-                            result = json.loads(text)
-                        except (TypeError, ValueError):
-                            continue
-                        if not isinstance(result, dict):
-                            continue
-                        task = result.get("task") or {}
-                        if result.get("ok") is True and result.get("synced") is True and args.get("action") == "ack_task" and task.get("status") == "in_progress":
-                            directory = Path(result.get("taskDirectory") or ".")
-                            if directory.is_absolute() and directory.name == task.get("task_id") and directory.parent.name == "tasks" and task.get("notifyTxn"):
-                                self._task_scope = (task["task_id"], directory.resolve(), task.get("assigned_to"), task["notifyTxn"])
-                        if args.get("action") != "submit_task":
-                            continue
-                        if result.get("ok") is True and result.get("synced") is True and task.get("status") == "submitted":
-                            self._task_scope = None
-                        if (isinstance(result, dict) and result.get("ok") is True and result.get("synced") is True
-                                and (result.get("notification") or {}).get("sent") is True
-                                and _execution_task.get() and (result.get("task") or {}).get("task_id") == _execution_task.get()
-                                and (result.get("task") or {}).get("status") == "submitted"):
-                            self._submitted_task = _execution_task.get()
                 _sanitize(item)
                 if creation_source and not task_tool and getattr(item, "state", None) in {"success", "error"}:
                     # Keep per-call native routing out of the model's saved
@@ -1089,19 +1050,18 @@ async def _prepare_manager_roster(ctx: Any) -> None:
 
 
 async def _prepare_task_context(ctx: Any, action: str, task_id: str) -> dict[str, Any] | None:
-    """Run the fixed, authorized ACK/read step before asking the model to decide."""
-    if action not in {"ack_task", "check_task", "begin", "get"}:
+    """Prepare a verified Task through the public tool before reasoning."""
+    if action not in {"begin", "get"}:
         raise ValueError("unsupported task preparation")
     toolkit = getattr(ctx.agent, "toolkit", None)
     if not hasattr(toolkit, "call_tool") or not hasattr(ctx.agent, "state"):
         return None
     schemas = await toolkit.get_tool_schemas()
-    public = action in {"begin", "get"}
-    name = next((t["function"]["name"] for t in schemas if (_is_task_tool(t["function"]["name"]) if public else t["function"]["name"] == "teamharness__taskflow")), None)
+    name = next((t["function"]["name"] for t in schemas if _is_task_tool(t["function"]["name"])), None)
     if not name:
         return None
     from agentscope.message import ToolCallBlock
-    arguments = {"action": action, "taskId": task_id} if public else {"role": "worker" if action == "ack_task" else "leader", "action": action, "payload": {"taskId": task_id}}
+    arguments = {"action": action, "taskId": task_id}
     call = ToolCallBlock(id="prepare-" + action + "-" + task_id, name=name, input=json.dumps(arguments))
     ctx.extras["coordination_prefetch_tools"] = ctx.extras.get("coordination_prefetch_tools", 0) + 1
     result = None
@@ -1122,11 +1082,10 @@ async def _prepare_task_context(ctx: Any, action: str, task_id: str) -> dict[str
                     value = json.loads(text)
                 except (ValueError, TypeError):
                     continue
-                if public:
-                    _record_phase_error(value)
-                if isinstance(value, dict) and ((public and isinstance(value.get("task"), dict)) or value.get("action") == action):
+                _record_phase_error(value)
+                if isinstance(value, dict) and isinstance(value.get("task"), dict):
                     result = value
-    if not result or (result.get("ok") is False if public else result.get("ok") is not True):
+    if not result or result.get("ok") is False:
         return None
     return result
 
@@ -1235,10 +1194,10 @@ def _load_phase_skill(ctx: Any, name: str) -> None:
     path = ASSET_DIR / "skills/team" / name / "SKILL.md"
     if path.is_file():
         text = path.read_text(encoding="utf-8")
-        if name == "project-management":
-            # Older Core bundles include obsolete main-task creation instructions.
-            text = text.partition("## Default: one main Task")[0].partition("## Project Files")[0]
-            text += "\nFor manual planning or Loop iteration, read the complete skill at " + str(path) + ".\n"
+        if name == "task-management" and os.getenv("AGENTTEAMS_AGENT_ROLE") in {"worker", "standalone", "remote-member"}:
+            worker_instructions = getattr(_native_module().task_cli, "worker_instructions", None)
+            if worker_instructions is not None:
+                text = worker_instructions(text)
         ctx.inject_context("The builtin " + name + " phase instructions are already loaded for this turn; do not reread them.\n" + text, source="teamharness_preloaded_skill")
 
 
@@ -1331,11 +1290,9 @@ async def _manager_report_context(ctx: Any) -> bool:
                 or execution.get("generation") != identity["generation"]
                 or execution.get("state") != "active"):
             raise RecoveryConflict("Task execution changed before native reasoning")
-        if task.get("task_plan_id"):
-            await _prepare_public_task_event(ctx, {"kind": "task_assigned", "task_id": identity["task_id"], "main_task_id": task.get("main_task_id", ""), "project_id": task.get("project_id", ""), "delivery_id": task.get("notifyTxn")})
-            return False
-        ctx.extras["execution_task_token"] = _execution_task.set(identity["task_id"])
-        _load_phase_skill(ctx, "task-execution")
+        if not task.get("task_plan_id"):
+            return True
+        await _prepare_public_task_event(ctx, {"kind": "task_assigned", "task_id": identity["task_id"], "main_task_id": task.get("main_task_id", ""), "project_id": task.get("project_id", ""), "delivery_id": task.get("notifyTxn")})
         return False
     if meta.get("event_id"):
         ctx.extras["source_event_token"] = _source_event.set(str(meta["event_id"]))
@@ -1358,11 +1315,9 @@ async def _manager_report_context(ctx: Any) -> bool:
                 or any(receipt.get(key, "") != api_event.get(key, "") for key in
                        ("kind", "task_id", "main_task_id", "project_id", "delivery_id", "submission_id"))):
             return True
-    if api_event.get("kind") == "handoff" and receipt:
-        saved_tasks = (((receipt.get("control") or {}).get("channel_meta") or {}).get("teamharness_main_tasks") or [])
-        ctx.extras["planning_tasks_token"] = _planning_tasks.set(frozenset(
-            task["taskId"] for task in saved_tasks if isinstance(task, dict) and isinstance(task.get("taskId"), str)))
-    if receipt.get("protocol") == "task/v1":
+    if api_event.get("kind") in {"handoff", "task_assigned", "task_submitted", "main_task_ready", "task_persist"}:
+        if receipt.get("protocol") != "task/v1":
+            return True
         if api_event.get("kind") in {"handoff", "task_submitted", "main_task_ready"}:
             native_id = str(meta.get("event_id") or "")
             if not native_id.startswith("$"):
@@ -1374,7 +1329,7 @@ async def _manager_report_context(ctx: Any) -> bool:
                 return True
             phase["closure"] = api_event["kind"] == "main_task_ready"
             if api_event.get("kind") == "handoff":
-                _planning_tasks.set(frozenset(admission["pending_task_ids"]))
+                ctx.extras["planning_tasks_token"] = _planning_tasks.set(frozenset(admission["pending_task_ids"]))
         await _prepare_public_task_event(ctx, api_event)
         return bool((_phase_retry.get() or {}).get("failed"))
     if not api_event and os.getenv("AGENTTEAMS_CONTROLLER_URL") and _room_id(ctx.request):
@@ -1399,100 +1354,23 @@ async def _manager_report_context(ctx: Any) -> bool:
     if os.getenv("AGENTTEAMS_AGENT_ROLE") != "manager" and isinstance(coordinator, dict) and coordinator.get("target_session"):
         ctx.extras["coordinator_route_token"] = _coordinator_route.set(coordinator)
         ctx.inject_context("Send the verified final result to this coordinator replyRoute; the coordinator relays it to the original requester: " + json.dumps(coordinator), source="teamharness_coordinator_route")
-    automatic_plan = api_event.get("dispatch_mode") == "automatic" and api_event.get("plan_type") != "loop"
-    if api_event.get("kind") in {"project_ready", "main_task_ready"}:
-        main_id = api_event.get("main_task_id", "")
-        project = await asyncio.to_thread(_controller_json,
-            ("tasks/" + urllib.parse.quote(main_id, safe="") if main_id else "projects/" + urllib.parse.quote(api_event["project_id"], safe="")) + "/meta")
+    if api_event.get("kind") == "project_ready":
+        project = await asyncio.to_thread(_controller_json, "projects/" + urllib.parse.quote(api_event["project_id"], safe="") + "/meta")
         nodes = project.get("tasks", [])
         parents = {node.get("parent_task_id") for node in nodes}
         leaves = [node for node in nodes if node.get("task_id") not in parents]
         if (os.getenv("AGENTTEAMS_AGENT_ROLE") not in {"leader", "team_leader"}
-                or project.get("status") not in ({"in_progress", "submitted"} if main_id else {"active"}) or project.get("plan_type") == "loop"
+                or project.get("status") != "active" or project.get("plan_type") == "loop"
                 or not leaves or any(node.get("status") != "completed" for node in leaves)):
             return True
-    if api_event.get("kind") == "main_task_ready":
-        ctx.extras["completion_task_token"] = _completion_task.set(api_event["main_task_id"])
-    if api_event.get("kind") in {"task_assigned", "task_submitted"}:
-        task = await asyncio.to_thread(_controller_json, "tasks/" + urllib.parse.quote(api_event["task_id"], safe="") + "/meta")
-        if (task.get("project_id", "") != api_event.get("project_id", "")
-                or task.get("main_task_id", "") != api_event.get("main_task_id", "")):
-            return True
-        if api_event["kind"] == "task_assigned":
-            if task.get("status") not in {"assigned", "in_progress"} or task.get("notifyTxn") != api_event.get("delivery_id"):
-                return True
-            if task.get("assigned_to") not in {meta.get("agent_matrix_user_id"), os.getenv("AGENTTEAMS_WORKER_NAME")}:
-                return True
-            ctx.extras["execution_task_token"] = _execution_task.set(api_event["task_id"])
-            prepared = await _prepare_task_context(ctx, "ack_task", api_event["task_id"])
-            if prepared and prepared.get("synced") is True:
-                acknowledged = prepared.get("task") or {}
-                directory = Path(prepared.get("taskDirectory") or ".")
-                if (acknowledged.get("task_id") == api_event["task_id"] and acknowledged.get("project_id", "") == api_event.get("project_id", "") and acknowledged.get("main_task_id", "") == api_event.get("main_task_id", "") and acknowledged.get("status") == "in_progress"
-                        and acknowledged.get("notifyTxn") == api_event.get("delivery_id")
-                        and directory.is_absolute() and directory.name == api_event["task_id"] and directory.parent.name == "tasks"):
-                    ctx.extras["ack_scope_token"] = _ack_scope.set((api_event["task_id"], directory.resolve(), acknowledged.get("assigned_to"), acknowledged["notifyTxn"]))
-                    task = acknowledged
-                    context = {key: prepared.get(key) for key in ("taskDirectory", "scratchDirectory", "spec", "inputs", "inputPullErrors")}
-                    ctx.inject_context("Your assignment is already acknowledged and synchronized. Do not ACK, pull or reread the supplied spec again. Execute from this authoritative context: " + json.dumps(context, ensure_ascii=False), source="teamharness_prepared_ack")
-                    _load_phase_skill(ctx, "task-execution")
-        elif task.get("status") != "submitted" or task.get("submission_id") != api_event.get("submission_id"):
-            return True
-        elif os.getenv("AGENTTEAMS_AGENT_ROLE") in {"leader", "team_leader"}:
-            if automatic_plan:
-                ctx.extras["review_task_token"] = _review_task.set((api_event["task_id"], api_event["submission_id"]))
-            prepared = await _prepare_task_context(ctx, "check_task", api_event["task_id"])
-            checked = (prepared or {}).get("task") or {}
-            if (prepared and prepared.get("pulled") and checked.get("task_id") == api_event["task_id"]
-                    and checked.get("project_id", "") == api_event.get("project_id", "") and checked.get("main_task_id", "") == api_event.get("main_task_id", "") and checked.get("status") == "submitted"
-                    and checked.get("submission_id") == api_event["submission_id"]):
-                context = {key: prepared.get(key) for key in ("result", "spec", "report", "validationErrors", "effective", "contextTruncated")}
-                ctx.extras["prepared_review"] = True
-                ctx.inject_context("check_task has already pulled and checked this exact submission. Do not call it or filesync again for the supplied evidence. Review this complete receipt, and accept or return it with taskflow action accept_task_result and payload {mainTaskId, taskId, submissionId, resultStatus, accepted} for a main-task plan; use projectflow with projectId only for legacy Project plans. Keep role leader. The tool still enforces current identity, digest and review gates. Read more only when this receipt is truncated or genuinely insufficient.\n" + json.dumps(context, ensure_ascii=False), source="teamharness_prepared_review")
-        ctx.inject_context("Authoritative task state was checked before execution: " + json.dumps({k:task.get(k) for k in ("task_id", "main_task_id", "project_id", "status", "assigned_to", "spec_path", "result_path", "submission_id")}), source="teamharness_api_state")
+        ctx.inject_context("Verify the accepted Project results and call projectflow complete_project with projectId and report.", source="teamharness_prepared_closure")
+        for tool in await ctx.agent.toolkit.get_tool_schemas():
+            name = tool["function"]["name"]
+            if name.split("__")[-1].lower() in {"execute_shell_command", "bash", "write_file", "edit_file", "edit", "write"}:
+                await ctx.agent.toolkit.remove_tool(name)
+        return False
     if (os.getenv("AGENTTEAMS_AGENT_ROLE") != "manager"
             and (os.getenv("AGENTTEAMS_AGENT_ROLE") not in {"leader", "team_leader"} or api_event)):
-        if api_event.get("kind") == "handoff":
-            _load_phase_skill(ctx, "project-management")
-        if api_event.get("kind") == "main_task_ready":
-            ctx.inject_context("All execution subtasks of this main Task are accepted. Use the supplied summaries, verify the whole request, then call taskflow complete_task with role leader and payload {taskId: " + json.dumps(api_event["main_task_id"]) + ", report}. Do not complete an optional Project, wait for its unrelated tasks, or repeat accepted work.", source="teamharness_prepared_closure")
-        if api_event.get("kind") == "project_ready":
-            ctx.inject_context("You already accepted each execution result. Use the supplied accepted-result summaries as the reviewed evidence; do not pull or re-check unchanged reports. Prepare the final user report and call projectflow complete_project with role leader and payload {projectId, report}. Investigate only an actual missing or inconsistent requirement.", source="teamharness_prepared_closure")
-        if os.getenv("AGENTTEAMS_AGENT_ROLE") in {"leader", "team_leader"} and api_event.get("kind") in {"task_submitted", "project_ready", "main_task_ready"}:
-            for tool in await ctx.agent.toolkit.get_tool_schemas():
-                name = tool["function"]["name"]
-                if name.split("__")[-1].lower() in {"execute_shell_command", "bash", "write_file", "edit_file", "edit", "write"}:
-                    await ctx.agent.toolkit.remove_tool(name)
-            if api_event.get("kind") == "task_submitted":
-                check = "the prepared check_task receipt" if ctx.extras.get("prepared_review") else "check_task"
-                ctx.inject_context(
-                    "This is result acceptance, not another execution assignment. Review the supplied result using " + check +
-                    " and accept_task_result, relying on independent QA's actual test evidence. Do not rerun accepted tests, "
-                    "edit deliverables, clean files or reproduce the Worker's work. If evidence is missing or inconsistent, "
-                    "request a revision instead of performing the work yourself.", source="teamharness_acceptance_tools")
-
-        if os.getenv("AGENTTEAMS_AGENT_ROLE") in {"leader", "team_leader"} and os.getenv("TEAMHARNESS_COORDINATION_URL"):
-            if api_event.get("kind") == "task_submitted" and not automatic_plan:
-                ctx.inject_context(
-                    "Check and accept or return this submission, then continue your existing manual DAG or Loop "
-                    "iteration/delegation protocol. Do not end merely because one result was accepted. "
-                    "A Loop does not receive the finite project_ready closure event.",
-                    source="teamharness_manual_continuation",
-                )
-                return False
-            ctx.inject_context(
-                "Use the Task tool for new work. Plan an existing registered main Task with action plan. "
-                "Only create a Project when the user explicitly asks. "
-                "Accept checked results; the task system dispatches newly ready leaves. Only scoped control notifications "
-                "wake Agents; progress messages do not. Do not send duplicate assignments or poll for progress. "
-                "For an automatic finite task_submitted, check and accept or return only this submission, then end this turn. "
-                "For existing legacy main-task plans the Controller sends main_task_ready after all subtasks are accepted; call taskflow complete_task with taskId and report then. For legacy Project plans it sends project_ready. Only on project_ready, "
-                "verify the whole request and call complete_project with projectId and report (your concise final "
-                "user report). This closes coordinating parents, saves the report and notifies the requester in one operation. "
-                "For manual DAG or Loop plans, continue your existing iteration/delegation protocol after acceptance; "
-                "Loops do not wait for the finite project_ready event.",
-                source="teamharness_api_coordination",
-            )
         return False
     sender = str(meta.get("sender_id") or request.get("user_id") or "")
     if not sender.startswith("@") or not _room_id(ctx.request):
@@ -1625,6 +1503,13 @@ def _register_coordination_hook(api: Any) -> None:
 
                 return HookResult(action=HookAction.SHORT_CIRCUIT, payload=Msg(
                     name="Manager", content=[{"type": "text", "text": getattr(ctx, "extras", {}).get("verified_final_report", "NO_REPLY")}], role="assistant"))
+            # An upgraded agent can still have a cached MCP registration.
+            toolkit = getattr(ctx.agent, "toolkit", None)
+            if toolkit is not None:
+                for schema in await toolkit.get_tool_schemas():
+                    name = schema["function"]["name"]
+                    if name.split("__")[-1].lower() == "taskflow":
+                        await toolkit.remove_tool(name)
             return HookResult()
 
     class CoordinationExit(HookBase):

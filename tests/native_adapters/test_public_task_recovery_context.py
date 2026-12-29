@@ -12,7 +12,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 
-@pytest.mark.parametrize("changed", [None, "process_id", "instance_id", "generation", "state", "missing"])
+@pytest.mark.parametrize("changed", [None, "process_id", "instance_id", "generation", "state", "missing", "legacy"])
 def test_recovered_managed_task_preparation_requires_current_execution(monkeypatch, changed):
     source = HARNESS / "adapters/teamharness/plugin.py"
     spec = importlib.util.spec_from_file_location("public_recovery_plugin", source)
@@ -23,7 +23,9 @@ def test_recovered_managed_task_preparation_requires_current_execution(monkeypat
 
     task = {"task_id":"execution-1", "task_plan_id":"plan", "main_task_id":"main", "notifyTxn":"assignment-1",
             "execution":{"process_id":"process-1", "instance_id":"instance-1", "generation":3, "state":"active"}}
-    if changed and changed != "missing":
+    if changed == "legacy":
+        del task["task_plan_id"]
+    elif changed and changed != "missing":
         task["execution"][changed] = "stale" if changed != "generation" else 2
 
     class Recovery:
@@ -38,7 +40,10 @@ def test_recovered_managed_task_preparation_requires_current_execution(monkeypat
     monkeypatch.setattr(plugin, "_load_phase_skill", lambda *args: pytest.fail("managed recovery loaded legacy instructions"))
     ctx = SimpleNamespace(agent=SimpleNamespace(), extras={}, request=SimpleNamespace(channel_meta={
         "task_execution":{"task_id":"execution-1", "team_id":"team", "instance_id":"instance-1", "generation":3}}))
-    if changed:
+    if changed == "legacy":
+        assert asyncio.run(plugin._manager_report_context(ctx)) is True
+        prepare.assert_not_awaited()
+    elif changed:
         with pytest.raises(Conflict): asyncio.run(plugin._manager_report_context(ctx))
         prepare.assert_not_awaited()
     else:

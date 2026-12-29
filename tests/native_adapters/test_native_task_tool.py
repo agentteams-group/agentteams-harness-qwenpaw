@@ -262,15 +262,21 @@ assert callable(ctx.extras['agentteams_canonical_admit'])
                     event={"kind":kind,"id":"receipt","main_task_id":"main","project_id":"","plan_type":"dag","dispatch_mode":"automatic"}
                     if action in {"accept","reject"}:event.update(task_id="execution-a",submission_id="s1")
                     sender="@worker:test" if action in {"accept","reject"} else "@leader:test"
-                    meta={"agent_matrix_user_id":"@leader:test","sender_id":sender,"room_id":"!task:test",
+                    meta={"event_id":"$current","agent_matrix_user_id":"@leader:test","sender_id":sender,"room_id":"!task:test",
                           "teamharness_matrix_coordination":True,"teamharness_coordination":event}
                     ctx=HookContext(request=SimpleNamespace(channel_meta=meta),session_id="review",agent_id="leader",root_session_id="review",root_agent_id="leader",workspace_dir=None,workspace=None,app_services=None,agent=agent,input_msgs=[Msg(name="Task system",role="user",content=[TextBlock(text="Review the current task result.")])])
-                    def read(path):
-                        if path.startswith("coordination/events/"):
-                            return {**event,"actor":sender,"recipient":"@leader:test","room_id":"!task:test"}
-                        if "execution-a" in path:return {"task_id":"execution-a","main_task_id":"main","status":"submitted","submission_id":"s1"}
-                        return {"task_id":"main","task_kind":"main","status":"in_progress","plan_type":"dag","tasks":[{"task_id":"execution-a","status":"completed"}]}
-                    with patch.object(plugin,"_controller_json",side_effect=read):
+                    from unittest.mock import AsyncMock
+                    receipt = {**event, "protocol": "task/v1", "actor": sender, "recipient": "@leader:test", "room_id": "!task:test"}
+                    candidate = {"id": "execution-a", "kind": "execution", "mainTaskId": "main", "status": "submitted",
+                                 "submissionId": "s1", "candidate": {"id": "s1", "artifacts": [], "reportFile": {"artifactId": "report-s1"}}}
+                    snapshot = {"task": {"id": "main", "kind": "main", "status": "in_progress",
+                                "nodes": [{"taskId": "execution-a", "status": "completed"}],
+                                "acceptedResults": [{**candidate, "status": "completed", "review": {
+                                    "id": "review-a", "submissionId": "s1", "status": "completed", "accepted": True}}]}}
+                    with patch.object(plugin, "_controller_json", return_value=receipt), \
+                         patch.object(plugin._phase_module(), "notify", AsyncMock(return_value={"active": True})), \
+                         patch.object(plugin, "_prepare_task_context", AsyncMock(return_value={"task": candidate})), \
+                         patch.object(plugin._native_module().task_cli, "run", return_value=snapshot):
                         testcase.assertFalse(await plugin._manager_report_context(ctx))
                     names=[tool["function"]["name"] for tool in await toolkit.get_tool_schemas()]
                     testcase.assertNotIn("execute_shell_command",names)
