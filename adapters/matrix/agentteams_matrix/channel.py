@@ -221,6 +221,7 @@ _MATRIX_PENDING_FINAL_MESSAGE_KEY = "matrix_pending_final_message"
 _MATRIX_STREAMING_FINAL_TEXT_KEY = "matrix_streaming_final_text"
 _MANAGER_FINAL_DELIVERY = ContextVar("manager_final_delivery", default=None)
 _MATRIX_FORCE_NOTICE_KEY = "matrix_force_notice"
+_MATRIX_DIRECT_RESPONSE_ERROR = "_matrix_direct_response_error"
 _MATRIX_PLACEHOLDER_THREAD_ROOT_KEY = "matrix_placeholder_thread_root"
 
 # Per-turn flag: at least one tool call/output message was routed during
@@ -621,6 +622,7 @@ class AgentTeamsMatrixChannel(BaseChannel):
 
     async def _publish_direct_execution(
         self, room_id: str, run_id: str, status: str, message_id: str | None = None,
+        *, response_error: bool = False,
     ) -> None:
         text = {
             "running": "正在处理，你可以继续补充信息或停止执行。",
@@ -630,6 +632,8 @@ class AgentTeamsMatrixChannel(BaseChannel):
             "failed": "本轮处理异常，执行已结束。",
             "unavailable": "目标执行已结束或不可用，未中断其他执行。",
         }[status]
+        if status == "failed" and response_error:
+            text = f"本轮执行失败，QwenPaw 返回错误（QWENPAW_RESPONSE_ERROR，event_id={run_id}）。"
         try:
             await self._room_send_with_retry(room_id, "m.room.message", {
                 "msgtype": "m.notice", "body": text, "org.agentteams.progress_only": True,
@@ -816,11 +820,12 @@ class AgentTeamsMatrixChannel(BaseChannel):
         try:
             async for item in self._stream_matrix_payload_native(payload):
                 yield item
-            kind = 'quiet'
+            kind = 'failed' if meta.get(_MATRIX_DIRECT_RESPONSE_ERROR) else 'quiet'
         except asyncio.CancelledError:
             kind = None if meta.get("resume_on_restart") else 'cancelled'
             raise
         finally:
+            meta.pop(_MATRIX_DIRECT_RESPONSE_ERROR, None)
             display = getattr(self, '_native_progress_by_run', {}).pop(run_id, None)
             if display and kind:
                 try:
@@ -860,21 +865,20 @@ class AgentTeamsMatrixChannel(BaseChannel):
             await asyncio.to_thread(outbox.start_direct, self._user_id, room_id, run_id, run[1])
         self._direct_runs[room_id] = run
         stream = super()._stream_with_tracker(payload)
-        status = "completed"
+        status = "failed"
         message_id = None
         try:
             await self._publish_direct_execution(room_id, run_id, "running")
             async for item in stream:
                 yield item
+            if not meta.get(_MATRIX_DIRECT_RESPONSE_ERROR):
+                status = "completed"
         except asyncio.CancelledError as exc:
             status = "stopped"
             if outbox and exc.args != ("user",):
                 meta["resume_on_restart"] = True
                 status = None
             message_id = self._active_thread_roots.get(room_id)
-            raise
-        except Exception:
-            status = "failed"
             raise
         finally:
             # Closing the native stream persists context and cancels its tools.
@@ -892,7 +896,10 @@ class AgentTeamsMatrixChannel(BaseChannel):
                 if status:
                     if outbox:
                         await asyncio.to_thread(outbox.finish_direct, self._user_id, room_id, run_id)
-                    await self._publish_direct_execution(room_id, run_id, status, message_id)
+                    if status == "failed" and meta.get(_MATRIX_DIRECT_RESPONSE_ERROR):
+                        await self._publish_direct_execution(room_id, run_id, status, response_error=True)
+                    else:
+                        await self._publish_direct_execution(room_id, run_id, status, message_id)
 
     async def _stream_recovered_task(self, payload):
         from task_recovery import RecoveryConflict, RecoveryUnavailable
@@ -5481,6 +5488,8 @@ class AgentTeamsMatrixChannel(BaseChannel):
                 text = self._text_from_message_event(pending)
             if send_meta.get("message_execution"):
                 await self._task_execution.messages.finish(send_meta["message_execution"], text)
+                if send_meta.get("is_dm") and text.strip() == "NO_REPLY":
+                    logger.info("Matrix direct message ended quietly: NO_REPLY event_id=%s", send_meta.get("event_id"))
             else:
                 await self._task_execution.finish(send_meta["task_execution"], request.session_id, text)
             if display is not None:
@@ -5606,6 +5615,10 @@ class AgentTeamsMatrixChannel(BaseChannel):
             await self._send_typing(to_handle, False)
             return
         if (request_meta or {}).get("message_execution"):
+            # BaseChannel can consume a response.error without raising. Keep
+            # only the outcome on this request, never the upstream error text.
+            if request_meta.get("is_dm"):
+                request_meta[_MATRIX_DIRECT_RESPONSE_ERROR] = True
             await self._send_typing(to_handle, False)
             return
         if (request_meta or {}).get("task_execution"):

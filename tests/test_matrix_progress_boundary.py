@@ -285,6 +285,56 @@ def test_handoff_with_main_task_does_not_duplicate_its_session_suffix(monkeypatc
     channel._is_dm_room.assert_not_awaited()
 
 
+@pytest.mark.parametrize("error", [None, {"message": "sensitive upstream detail"}])
+def test_direct_message_reports_native_response_error_without_leaking_it(error, monkeypatch):
+    from agentteams_matrix.channel import DIRECT_EXECUTION_KEY, _MATRIX_STREAMING_FINAL_TEXT_KEY, logger
+    from agentteams_matrix.message_execution import MessageExecution
+
+    # Exercise BaseChannel itself. It calls _on_consume_error for response.error
+    # and then returns normally, unlike a raised exception.
+    channel = AgentTeamsMatrixChannel.__new__(AgentTeamsMatrixChannel)
+    channel._session_receipts = channel._managed_sync = channel._on_reply_sent = None
+    channel._direct_runs = {}
+    channel._room_send_with_retry = AsyncMock()
+    channel._send_typing = AsyncMock()
+    channel._before_consume_process = channel._finish_response_cycle = AsyncMock()
+    channel._clear_session_turn_usage = Mock()
+    channel._commit_turn_usage = AsyncMock(return_value=[])
+    channel._serialize_event_for_sse = Mock(return_value="{}")
+    channel.streaming_enabled = False
+    channel._workspace = SimpleNamespace(task_tracker=SimpleNamespace())
+    matrix = Mock()
+    execution = channel._task_execution = SimpleNamespace(matrix=matrix, sessions=Mock())
+    messages = execution.messages = MessageExecution(channel, execution)
+    identity = {"event_key": "key"}
+    messages.turns["key"] = {"identity": identity}
+    meta = {"is_dm": True, "room_id": "!dm:test", "event_id": "$input",
+            "message_execution": identity, _MATRIX_STREAMING_FINAL_TEXT_KEY: "NO_REPLY"}
+
+    async def process(request):
+        yield SimpleNamespace(object="response", status="completed", error=error)
+
+    async def run():
+        channel._process = process
+        async for _ in channel._stream_matrix_payload({"meta": meta, "sender_id": "@user:test"}):
+            pass
+
+    info = Mock()
+    monkeypatch.setattr(logger, "info", info)
+    asyncio.run(run())
+    sent = [call.args[2] for call in channel._room_send_with_retry.await_args_list]
+    assert [item[DIRECT_EXECUTION_KEY]["status"] for item in sent] == ["running", "failed" if error else "completed"]
+    assert sent[-1][DIRECT_EXECUTION_KEY]["run_id"] == "$input"
+    if error:
+        assert "$input" in sent[-1]["body"] and "QWENPAW_RESPONSE_ERROR" in sent[-1]["body"]
+        assert "sensitive upstream detail" not in str(sent)
+        matrix.message_cancel.assert_not_called()
+    else:
+        matrix.message_cancel.assert_called_once_with(identity)
+        assert any("NO_REPLY" in call.args[0] and "$input" in call.args for call in info.call_args_list)
+    matrix.message_save_reply.assert_not_called()
+
+
 def test_internal_coordination_does_not_advertise_private_conversation_controls(monkeypatch):
     channel = AgentTeamsMatrixChannel.__new__(AgentTeamsMatrixChannel)
     channel._direct_runs = {}
