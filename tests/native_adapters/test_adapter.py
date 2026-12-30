@@ -299,6 +299,27 @@ def test_plugin_does_not_patch_qwenpaw_private_runtime():
     assert "save_agent_config" not in source
 
 
+@pytest.mark.parametrize("role", ["worker", "leader"])
+def test_task_skill_precedes_dynamic_record_without_changing_it(monkeypatch, role):
+    module = load_plugin()
+    monkeypatch.setenv("AGENTTEAMS_AGENT_ROLE", role)
+    rendered = []
+    for record in ("first assignment", "different assignment"):
+        injections = []
+
+        def inject(text, *, source, priority=100):
+            injections.append((priority, text))
+
+        ctx = types.SimpleNamespace(inject_context=inject)
+        ctx.inject_context(record, source="teamharness_public_task_prepared")
+        module._load_phase_skill(ctx, "task-management")
+        prefix, body = [text for _, text in sorted(injections, key=lambda item: item[0])]
+        assert body == record
+        assert "## Read artifacts" in prefix
+        rendered.append(prefix)
+    assert rendered[0] == rendered[1]
+
+
 @pytest.mark.parametrize("role", ["worker", "standalone", "remote-member", "leader", "manager"])
 def test_task_preload_uses_core_worker_sections_when_available(monkeypatch, role):
     module = load_plugin()

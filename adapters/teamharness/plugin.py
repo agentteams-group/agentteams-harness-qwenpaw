@@ -1213,6 +1213,11 @@ async def _prepare_public_task_event(ctx: Any, event: dict) -> None:
             await toolkit.remove_tool(name)
 
 
+# QwenPaw sorts injections by ascending priority. Keep stable role text
+# ahead of request-specific context (default 100), even if registered later.
+_TASK_SKILL_PRIORITY = 90
+
+
 def _load_phase_skill(ctx: Any, name: str) -> None:
     path = ASSET_DIR / "skills/team" / name / "SKILL.md"
     if path.is_file():
@@ -1224,7 +1229,8 @@ def _load_phase_skill(ctx: Any, name: str) -> None:
                 text = cli.role_instructions(text, role)
             elif role in {"worker", "standalone", "remote-member"} and hasattr(cli, "worker_instructions"):
                 text = cli.worker_instructions(text)
-        ctx.inject_context("The builtin " + name + " phase instructions are already loaded for this turn; do not reread them.\n" + text, source="teamharness_preloaded_skill")
+        ctx.inject_context("The builtin " + name + " phase instructions are already loaded for this turn; do not reread them.\n" + text, source="teamharness_preloaded_skill",
+                           priority=_TASK_SKILL_PRIORITY)
 
 
 async def _prepare_delivery_context(ctx: Any) -> None:
