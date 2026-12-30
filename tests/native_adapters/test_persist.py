@@ -40,11 +40,12 @@ def test_persist_prepares_existing_main_and_rejects_superseded_watch(plugin):
     ctx = SimpleNamespace(agent=SimpleNamespace(toolkit=toolkit), extras={}, inject_context=Mock())
     event = {"kind": "task_persist", "main_task_id": "main", "delivery_id": "wake"}
     task = {"kind": "main", "id": "main", "status": "in_progress", "persist": {"delivery": "wake", "generation": "current", "goal": "等待验收"}}
-    cli = Mock()
-    cli.run.return_value = {"task": task}
-    with patch.object(plugin, "_native_module", return_value=SimpleNamespace(task_cli=cli)):
+    # Mock only the Controller lookup. Exercise the real role-specific Skill.
+    with patch.object(plugin._native_module().task_cli, "run", return_value={"task": task}) as read, \
+            patch.dict("os.environ", AGENTTEAMS_AGENT_ROLE="leader"):
         asyncio.run(plugin._prepare_public_task_event(ctx, event))
-        cli.run.assert_called_once_with({"action": "get", "taskId": "main"})
+        read.assert_called_once_with({"action": "get", "taskId": "main"})
+        assert any("## Plan as Leader" in call.args[0] for call in ctx.inject_context.call_args_list)
         assert ctx.extras["persistTurn"] == {"taskId": "main", "generation": "current"}
         toolkit.remove_tool.assert_not_called()
         assert "existing Task" in ctx.inject_context.call_args_list[0].args[0]

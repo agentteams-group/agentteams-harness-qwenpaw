@@ -145,6 +145,14 @@ def _task_context_module():
     return module
 
 
+def _prepared_text(prepared):
+    common = _task_context_module()
+    if hasattr(common, "prepared_text"):
+        return common.prepared_text(prepared)
+    # A standalone adapter can still have a pre-formatter Core bundle.
+    return prepared["fact"] + "\n" + json.dumps(common.model_context(prepared["context"]), ensure_ascii=False)
+
+
 @lru_cache(maxsize=1)
 def _native_module():
     path = ASSET_DIR / "mcp/common/task_native.py"
@@ -398,7 +406,9 @@ def _sanitizer_factory(_ctx: Any, _agent_config: Any):
                     and (result.get("notification") or {}).get("status") != "inline")
             elif action == "plan":
                 projected["phaseComplete"] = _planning_tasks.get().issubset(getattr(self, "_planned_tasks", set()) | {task_id})
-            item.content[:] = [TextBlock(text=json.dumps(projected, ensure_ascii=False))]
+            encode = getattr(_task_context_module(), "model_json", None)
+            content = encode(projected) if encode else json.dumps(projected, ensure_ascii=False)
+            item.content[:] = [TextBlock(text=content)]
             self._task_receipt_ids = seen | {receipt[0]}
             if creation_source:
                 if (os.getenv("AGENTTEAMS_AGENT_ROLE") in {"leader", "team_leader"}
@@ -1178,7 +1188,7 @@ async def _prepare_public_task_event(ctx: Any, event: dict) -> None:
             if field in prepared:
                 key = {"execution": "execution_task_token", "ack": "ack_scope_token", "review": "review_task_token", "completion": "completion_task_token"}[field]
                 ctx.extras[key] = variable.set(prepared[field])
-        ctx.inject_context(prepared["fact"] + "\n" + json.dumps(common.model_context(prepared["context"]), ensure_ascii=False), source="teamharness_public_task_prepared")
+        ctx.inject_context(_prepared_text(prepared), source="teamharness_public_task_prepared")
     if os.getenv("AGENTTEAMS_OTEL_ENABLED", "").lower() in {"true", "1"}:
         from at_native_telemetry import bind_task_context
         bind_task_context(prepared)
@@ -1359,8 +1369,7 @@ async def _manager_report_context(ctx: Any) -> bool:
             if os.getenv("AGENTTEAMS_OTEL_ENABLED", "").lower() in {"true", "1"}:
                 from at_native_telemetry import bind_task_context
                 bind_task_context(prepared)
-            ctx.inject_context(prepared["fact"] + "\n" + json.dumps(
-                _task_context_module().model_context(prepared["context"]), ensure_ascii=False),
+            ctx.inject_context(_prepared_text(prepared),
                 source="teamharness_task_room_context")
     route = meta.get("teamharness_requester_route")
     if isinstance(route, dict) and route.get("target_session"):
