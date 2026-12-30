@@ -285,6 +285,15 @@ def _sanitizer_factory(_ctx: Any, _agent_config: Any):
                 await stream.aclose()
 
         async def on_system_prompt(self, agent: Any, current_prompt: str) -> str:
+            # Standalone plugin installs may have no Worker host package.
+            if "# AGENTS.md" in current_prompt and "# SOUL.md" in current_prompt:
+                try:
+                    from qwenpaw_worker.prompt_policies import deduplicate_workspace_policies
+                except ModuleNotFoundError as error:
+                    if error.name not in {"qwenpaw_worker", "qwenpaw_worker.prompt_policies"}:
+                        raise
+                else:
+                    current_prompt = deduplicate_workspace_policies(current_prompt)
             contract = _team_prompt(agent)
             if contract and contract not in current_prompt:
                 if os.getenv("AGENTTEAMS_AGENT_ROLE") == "manager":

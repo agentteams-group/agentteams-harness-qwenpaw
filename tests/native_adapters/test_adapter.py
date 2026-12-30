@@ -446,3 +446,35 @@ def test_roster_injection_cannot_replace_the_shared_intake_protocol(monkeypatch)
     assert '"leader": "lead"' in roster
     assert "spec:<complete original" not in roster
     assert "protocol and registered" not in roster
+
+
+@pytest.mark.parametrize("gap", ["\n\n", "\n\n\n\n"])
+def test_legacy_system_prompt_preserves_one_complete_policy_pair(monkeypatch, gap):
+    from qwenpaw_worker.prompt_policies import (
+        PRIVATE_CLEANUP_PROMPT_POLICY,
+        SESSION_FILE_PROMPT_POLICY,
+    )
+
+    module = load_plugin()
+    monkeypatch.setitem(sys.modules, "agentscope.middleware", types.SimpleNamespace(MiddlewareBase=object))
+    monkeypatch.setenv("AGENTTEAMS_AGENT_ROLE", "leader")
+    middleware = module._sanitizer_factory(None, None)
+    pair = SESSION_FILE_PROMPT_POLICY + "\n\n" + PRIVATE_CLEANUP_PROMPT_POLICY
+    agents = "# AGENTS.md" + gap + "Project instructions.\n\n" + pair
+    soul = "# SOUL.md" + gap + "Keep answers brief.\n\n" + pair
+    teams = "# TEAMS.md" + gap + "Roster."
+    host = gap.join([agents, soul, teams])
+    contract = module._team_prompt(None)
+    assert contract
+
+    def render(prompt):
+        return asyncio.run(middleware.on_system_prompt(None, prompt))
+
+    result = render(host)
+    assert result.count(pair) == 1
+    assert result.endswith(soul + gap + teams + "\n\n" + contract)
+    assert "Project instructions." in result
+    assert render(result) == result
+    for prompt in (agents, soul, teams + "\n\n" + pair, host.replace(pair, pair + " Custom rule.", 1),
+                   host.replace("SOUL.md", "NOTES.md"), host.replace(agents, agents + "\n\nMore context.")):
+        assert render(prompt) == prompt + "\n\n" + contract
