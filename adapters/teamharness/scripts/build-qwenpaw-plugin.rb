@@ -91,17 +91,34 @@ Dir.mktmpdir("teamharness-qwenpaw-") do |tmp|
   ].each do |entry|
     copy_entry(plugin_root, asset_dir, entry)
   end
-  public_skills = asset_dir / "qwenpaw-skills"
-  public_skills.mkpath
-  %w[agent team].each do |group|
-    Dir.glob((plugin_root / "skills" / group / "*").to_s).each do |skill|
-      FileUtils.cp_r(skill, public_skills)
+  # Registration accepts one directory per role. Use the Core manifest and renderer.
+  renderer = plugin_root / "mcp/common/stage_task_skill.py"
+  if renderer.file?
+    {"leader" => "qwenpaw-leader-skills", "worker" => "qwenpaw-skills", "manager" => "skills/manager"}.each do |role, folder|
+      target = asset_dir / folder
+      target.mkpath
+      manifest.fetch("skills").values.flatten.each do |skill|
+        next unless skill.fetch("roles").include?(role)
+        next if (target / skill.fetch("id")).directory?
+
+        FileUtils.cp_r(plugin_root / skill.fetch("path"), target)
+      end
+      system("python3", "-B", renderer.to_s, target.to_s, role, exception: true)
     end
+  else
+    public_skills = asset_dir / "qwenpaw-skills"
+    public_skills.mkpath
+    %w[agent team].each do |group|
+      Dir.glob((plugin_root / "skills" / group / "*").to_s).each do |skill|
+        FileUtils.cp_r(skill, public_skills)
+      end
+    end
+
   end
 
   copy_entry(adapter_root, staging, "plugin.py")
   # QwenPaw registers one skill root per plugin; Managers use skills/manager.
-  FileUtils.cp_r(plugin_root / "skills/agent/task-diagnosis", asset_dir / "skills/manager")
+  FileUtils.cp_r(plugin_root / "skills/agent/task-diagnosis", asset_dir / "skills/manager") unless renderer.file?
   copy_entry(adapter_root, staging, "task_trace.py")
 
   qwenpaw_manifest = {

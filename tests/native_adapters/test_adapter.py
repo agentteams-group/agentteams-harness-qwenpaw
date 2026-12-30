@@ -307,12 +307,16 @@ def test_task_preload_uses_core_worker_sections_when_available(monkeypatch, role
     texts = []
     ctx = types.SimpleNamespace(inject_context=lambda text, **kw: texts.append(text))
     module._load_phase_skill(ctx, "task-management")
-    assert "## Execute as Worker" in texts[0] and "## Read artifacts" in texts[0]
-    if hasattr(cli, "worker_instructions") and role in {"worker", "standalone", "remote-member"}:
+    assert "## Read artifacts" in texts[0]
+    if hasattr(cli, "role_instructions") and role in {"leader", "manager"}:
+        assert "## Execute as Worker" not in texts[0]
+        assert ("## Plan as Leader" in texts[0]) == (role == "leader")
+    elif hasattr(cli, "worker_instructions") and role in {"worker", "standalone", "remote-member"}:
         assert "## Manager intake" not in texts[0] and "## Review as Leader" not in texts[0]
         assert "## Plan as Leader" not in texts[0] and "## Complete as Leader" not in texts[0]
     else:
         assert "## Manager intake" in texts[0]
+    monkeypatch.delattr(cli, "role_instructions", raising=False)
     monkeypatch.delattr(cli, "worker_instructions", raising=False)
     module._load_phase_skill(ctx, "task-management")
     assert "## Manager intake" in texts[-1]

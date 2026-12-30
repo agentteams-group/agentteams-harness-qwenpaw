@@ -59,7 +59,9 @@ def _team_prompt(_agent: Any) -> str:
         # Read the one public intake contract for the native system prompt;
         # transient roster hints must not duplicate or override this policy.
         try:
-            return (ASSET_DIR / "skills/team/task-management/SKILL.md").read_text(encoding="utf-8").partition("## Plan as Leader")[0].strip()
+            text = (ASSET_DIR / "skills/team/task-management/SKILL.md").read_text(encoding="utf-8")
+            render = getattr(_native_module().task_cli, "role_instructions", None)
+            return render(text, "manager") if render else text.partition("## Plan as Leader")[0].strip()
         except OSError:
             return ""
     path = ASSET_DIR / "prompts" / "team" / "TEAMS.md"
@@ -77,6 +79,9 @@ def _team_prompt(_agent: Any) -> str:
 def _skill_dir() -> Path:
     if os.getenv("AGENTTEAMS_AGENT_ROLE") == "manager":
         return ASSET_DIR / "skills/manager"
+    role = os.getenv("AGENTTEAMS_AGENT_ROLE", "worker")
+    if role in {"leader", "team_leader"} and (ASSET_DIR / "qwenpaw-leader-skills").is_dir():
+        return ASSET_DIR / "qwenpaw-leader-skills"
     return ASSET_DIR / "qwenpaw-skills"
 
 
@@ -1141,13 +1146,18 @@ async def _prepare_public_task_event(ctx: Any, event: dict) -> None:
     common = _task_context_module()
     prepared = {"planning": sorted(_planning_tasks.get())} if kind == "handoff" else {}
     if kind != "handoff":
+        if hasattr(common, "preparation_arguments"):
+            arguments = common.preparation_arguments(event)
+        else:  # Compatibility with a pre-projection Core bundle.
+            arguments = {"action": "begin" if kind == "task_assigned" else "get",
+                         "taskId": event.get("main_task_id" if kind in {"main_task_ready", "task_persist"} else "task_id")}
         if kind in {"main_task_ready", "task_persist"}:
             # The public MCP tool returns a node page. Verify all submissions
             # against the full CLI snapshot before projecting the model context.
-            result = await asyncio.to_thread(_native_module().task_cli.run, {"action": "get", "taskId": event["main_task_id"]})
+            result = await asyncio.to_thread(_native_module().task_cli.run, arguments)
             _record_phase_error(result)
         else:
-            result = await _prepare_task_context(ctx, "begin" if kind == "task_assigned" else "get", event.get("task_id"))
+            result = await _prepare_task_context(ctx, arguments["action"], arguments["taskId"])
         if (_phase_retry.get() or {}).get("failed"):
             return
         prepared = common.prepare(kind, event, result)
@@ -1188,10 +1198,13 @@ def _load_phase_skill(ctx: Any, name: str) -> None:
     path = ASSET_DIR / "skills/team" / name / "SKILL.md"
     if path.is_file():
         text = path.read_text(encoding="utf-8")
-        if name == "task-management" and os.getenv("AGENTTEAMS_AGENT_ROLE") in {"worker", "standalone", "remote-member"}:
-            worker_instructions = getattr(_native_module().task_cli, "worker_instructions", None)
-            if worker_instructions is not None:
-                text = worker_instructions(text)
+        if name == "task-management":
+            role = os.getenv("AGENTTEAMS_AGENT_ROLE", "worker")
+            cli = _native_module().task_cli
+            if hasattr(cli, "role_instructions"):
+                text = cli.role_instructions(text, role)
+            elif role in {"worker", "standalone", "remote-member"} and hasattr(cli, "worker_instructions"):
+                text = cli.worker_instructions(text)
         ctx.inject_context("The builtin " + name + " phase instructions are already loaded for this turn; do not reread them.\n" + text, source="teamharness_preloaded_skill")
 
 
