@@ -3,6 +3,7 @@
 from adapter_fixture import HARNESS, core_source
 
 import asyncio
+import hashlib
 import importlib.util
 import json
 import os
@@ -57,6 +58,12 @@ class NativePublicContextTest(unittest.TestCase):
                 task.update(status="submitted", submissionId="s1", candidate={"id": "s1", "artifacts": [], "reportFile": {"artifactId": "report-s1"}})
             if kind == "main_task_ready":
                 result = {"task": {"id": "main", "kind": "main", "status": "in_progress", "nodes": [{"taskId": "t1", "status": "completed"}], "acceptedResults": [{"id": "t1", "kind": "execution", "mainTaskId": "main", "status": "completed", "submissionId": "s1", "candidate": {"id": "s1"}, "review": {"id": "r1", "submissionId": "s1", "accepted": True, "status": "completed"}}]}}
+            cli = plugin._native_module().task_cli
+            preview = kind == "main_task_ready" and hasattr(plugin._task_context_module(), "with_ready_evidence")
+            if preview:
+                version = hashlib.sha256(b"final draft").hexdigest()
+                result["task"]["acceptedResults"][0]["candidate"]["artifacts"] = [
+                    dict(name="release.txt", kind="output", artifactId="delivered", size=11, version=version, sha256=version)]
             class Session:
                 async def call_tool(self, name, arguments, **kwargs):
                     calls.append((arguments["action"], arguments["taskId"]))
@@ -79,12 +86,32 @@ class NativePublicContextTest(unittest.TestCase):
             ctx = SimpleNamespace(request=SimpleNamespace(channel_meta=meta), agent=agent, extras={}, inject_context=lambda text, **kw: texts.append(text))
             try:
                 with patch.dict(os.environ, {"AGENTTEAMS_AGENT_ROLE": "worker" if kind == "task_assigned" else "leader"}), patch.object(plugin, "_controller_json", return_value=receipt) as backend, patch.object(plugin._phase_module(), "notify", new=AsyncMock(return_value={"active": True, "pending_task_ids": ["main"]})) as lifecycle:
-                    with patch.object(plugin._native_module().task_cli, "run", return_value=result) as read:
+                    with patch.object(cli, "run", return_value=result) as read, patch.object(
+                    cli, "preview_text", create=True, return_value=dict(taskId="t1", name="release.txt",
+                        text="final draft", version=version if preview else "", truncated=False)) as view:
                         self.assertFalse(await plugin._manager_report_context(ctx))
                     if kind == "main_task_ready":
                         read.assert_called_once_with({"action": "get", "taskId": "main"})
                     else:
                         read.assert_not_called()
+                if preview:
+                    view.assert_called_once_with(dict(action="files_read", taskId="t1", name="release.txt",
+                                                      artifactId="delivered", version=version, limit=11))
+                    self.assertTrue(any("final draft" in text for text in texts))
+                    from agentscope.tool import ToolResponse
+                    from agentscope.message import TextBlock
+                    middleware = plugin._sanitizer_factory(None, None)
+                    phase = plugin._phase_retry.get()
+                    self.assertEqual(phase["readyContext"]["id"], "main")
+                    response = ToolResponse(state="success", content=[TextBlock(text=json.dumps(
+                        dict(reworkId="repair", reworkedTaskId="t1")))])
+                    middleware._inject_task_receipt(response, "task", dict(action="rework", taskId="t1", submissionId="old"))
+                    self.assertFalse(phase.get("settled"))
+                    middleware._inject_task_receipt(response, "task", dict(action="rework", taskId="t1", submissionId="s1"))
+                    self.assertTrue(phase["settled"])
+                    self.assertIn("Rework is saved", middleware._finished_phase_receipt)
+                else:
+                    view.assert_not_called()
                 self.assertEqual(backend.call_count, 1)
                 if kind == "task_assigned": lifecycle.assert_not_awaited()
                 else: lifecycle.assert_awaited_once_with("event-1", "$current", "begin")
@@ -103,7 +130,16 @@ class NativePublicContextTest(unittest.TestCase):
                 else:
                     self.assertTrue(any("# Task Collaboration" in text for text in texts))
                 if kind == "task_assigned": self.assertEqual(plugin._ack_scope.get()[2], "canonical-cr")
-                elif kind == "task_submitted": self.assertEqual(plugin._review_task.get(), ("t1", "s1"))
+                elif kind == "task_submitted":
+                    self.assertEqual(plugin._review_task.get(), ("t1", "s1"))
+                    from agentscope.tool import ToolResponse
+                    from agentscope.message import TextBlock
+                    middleware = plugin._sanitizer_factory(None, None)
+                    for replaced in ("other", "t1"):
+                        result = dict(reworkId="r2", reworkedTaskId="source", task=dict(nodes=[dict(reworkOf=replaced)]))
+                        item = ToolResponse(state="success", content=[TextBlock(text=json.dumps(result))])
+                        middleware._inject_task_receipt(item, "task", dict(action="rework", taskId="source", submissionId="src"))
+                        self.assertEqual(bool(getattr(middleware, "_finished_phase_receipt", "")), replaced == "t1")
                 elif kind == "main_task_ready": self.assertEqual(plugin._completion_task.get(), "main")
                 else:
                     self.assertEqual(plugin._planning_tasks.get(), frozenset({"main"}))

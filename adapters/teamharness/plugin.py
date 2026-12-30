@@ -317,7 +317,7 @@ def _sanitizer_factory(_ctx: Any, _agent_config: Any):
                 return
             if not creation_source:
                 operation = ((args.get("action"), args.get("taskId")) if tool_name == "task"
-                             and isinstance(args.get("action"), str) and args.get("action") in {"plan", "submit", "accept", "reject", "complete"}
+                             and isinstance(args.get("action"), str) and args.get("action") in {"plan", "submit", "accept", "reject", "complete", "rework"}
                              and isinstance(args.get("taskId"), str) else receipts.task_operation_command(args.get("command")))
                 if not operation:
                     return
@@ -327,6 +327,17 @@ def _sanitizer_factory(_ctx: Any, _agent_config: Any):
                     expected = task_id if task_id in _planning_tasks.get() else ""
                 elif action == "submit":
                     expected = _execution_task.get()
+                elif action == "rework":
+                    ready = (_phase_retry.get() or {}).get("readyContext") or {}
+                    if review_scope:
+                        # The receipt below identifies the replaced consumer.
+                        expected = task_id
+                    else:
+                        if (not _completion_task.get() or ready.get("id") != _completion_task.get()
+                                or not any(child.get("id") == task_id and child.get("submissionId") == args.get("submissionId")
+                                           for child in ready.get("acceptedResults", []))):
+                            return
+                        expected = task_id
                 elif action == "complete":
                     expected = _completion_task.get()
                 else:
@@ -349,6 +360,12 @@ def _sanitizer_factory(_ctx: Any, _agent_config: Any):
             _record_phase_error(result)
             if item.state != "success":
                 return
+            if not creation_source and action == "rework" and review_scope:
+                # Only a receipt replacing the submitted execution settles its
+                # review. A rework elsewhere leaves the pending candidate open.
+                nodes = (result.get("task") or {}).get("nodes") or []
+                if not any(node.get("reworkOf") == review_scope[0] for node in nodes):
+                    return
             if creation_source:
                 sources = _creation_sources.get()
                 refreshed = receipts.refresh_creation_inputs(result, sources or [], creation_source)
@@ -425,7 +442,7 @@ def _sanitizer_factory(_ctx: Any, _agent_config: Any):
             self._finished_phase_receipt = "\n\n".join([fact, *[entry["fact"] for entry in extra]])
             self._finished_phase_display = _native_module().terminal_display(action, args, result) or "NO_REPLY"
             phase = _phase_retry.get()
-            if phase and phase.get("closure") and action == "complete":
+            if phase and phase.get("closure") and action in {"complete", "rework"}:
                 phase["settled"] = True
 
         def _record_intake_outcome(self, event_id: str, outcome: str) -> None:
@@ -775,7 +792,16 @@ def _sanitizer_factory(_ctx: Any, _agent_config: Any):
                     text = "".join(block.get("text", "") if isinstance(block, dict)
                                    else getattr(block, "text", "") for block in getattr(item, "content", []))
                     try:
-                        _record_phase_error(json.loads(text))
+                        result = json.loads(text)
+                        _record_phase_error(result)
+                        ready = (_phase_retry.get() or {}).get("readyContext")
+                        if ready and args.get("action") == "get" and isinstance(result, dict):
+                            common = _task_context_module()
+                            if hasattr(common, "reuse_ready_evidence"):
+                                refreshed = common.reuse_ready_evidence(result, ready)
+                                if refreshed != result:
+                                    from agentscope.message import TextBlock
+                                    item.content[:] = [TextBlock(text=common.model_json(refreshed))]
                     except (TypeError, ValueError):
                         pass
                     self._inject_task_receipt(item, "task", args, creation_source, related_sources)
@@ -1180,6 +1206,10 @@ async def _prepare_public_task_event(ctx: Any, event: dict) -> None:
         if (_phase_retry.get() or {}).get("failed"):
             return
         prepared = common.prepare(kind, event, result)
+        if kind == "main_task_ready" and hasattr(common, "with_ready_evidence"):
+            prepared = await asyncio.to_thread(common.with_ready_evidence, prepared, _native_module().task_cli.preview_text)
+            if (phase := _phase_retry.get()) is not None:
+                phase["readyContext"] = prepared["context"]
         if kind == "task_persist":
             ctx.extras["persistTurn"] = prepared["persistTurn"]
         if kind == "task_assigned":
