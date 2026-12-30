@@ -21,6 +21,11 @@ from qwenpaw_worker.api import QwenPawApiClient
 from qwenpaw_worker.config import WorkerConfig, _relative_storage_prefix
 from qwenpaw_worker.heartbeat import WorkerHeartbeat, run_worker_heartbeat_loop
 from qwenpaw_worker.log import configure_worker_logging
+from qwenpaw_worker.prompt_policies import (
+    PRIVATE_CLEANUP_PROMPT_POLICY,
+    SESSION_FILE_PROMPT_POLICY,
+    SESSION_FILE_PROMPT_POLICY_MARKER,
+)
 from qwenpaw_worker.sync import FileSync, push_loop
 from qwenpaw_worker.update import MemberRuntimeConfig, RuntimeUpdater, skill_tree_digest
 
@@ -36,14 +41,6 @@ DEFAULT_AGENT_ID = "default"
 DEFAULT_BUILTIN_QWENPAW_PLUGINS_DIR = Path("/opt/agentteams/qwenpaw-builtin/plugins")
 BUILTIN_QWENPAW_PLUGIN_MARKER = ".agentteams-builtin-plugin.sha256"
 COPAW_MIGRATION_MARKER = ".copaw-migrated"
-SESSION_FILE_PROMPT_POLICY = """Do not read, list, grep, glob, summarize, copy, or expose files under sessions/.
-Session files are runtime-private state and may contain private conversation history.
-This rule applies to all channels, users, and sessions, not only DingTalk."""
-SESSION_FILE_PROMPT_POLICY_MARKER = "Session files are runtime-private state"
-PRIVATE_CLEANUP_PROMPT_POLICY = """Use $TMPDIR for your private temporary build and rehearsal files.
-You can clean files beneath your workspace or $TMPDIR without human approval.
-Run cleanup as a standalone rm command with explicit paths; do not combine it with other shell commands.
-Deleting the workspace root, shared directories, other tasks, or files outside your private directories requires approval."""
 
 
 def _duration_ms(started_at: float) -> int:

@@ -59,7 +59,9 @@ def _team_prompt(_agent: Any) -> str:
         # Read the one public intake contract for the native system prompt;
         # transient roster hints must not duplicate or override this policy.
         try:
-            return (ASSET_DIR / "skills/team/task-management/SKILL.md").read_text(encoding="utf-8").partition("## Plan as Leader")[0].strip()
+            text = (ASSET_DIR / "skills/team/task-management/SKILL.md").read_text(encoding="utf-8")
+            render = getattr(_native_module().task_cli, "role_instructions", None)
+            return render(text, "manager") if render else text.partition("## Plan as Leader")[0].strip()
         except OSError:
             return ""
     path = ASSET_DIR / "prompts" / "team" / "TEAMS.md"
@@ -77,6 +79,9 @@ def _team_prompt(_agent: Any) -> str:
 def _skill_dir() -> Path:
     if os.getenv("AGENTTEAMS_AGENT_ROLE") == "manager":
         return ASSET_DIR / "skills/manager"
+    role = os.getenv("AGENTTEAMS_AGENT_ROLE", "worker")
+    if role in {"leader", "team_leader"} and (ASSET_DIR / "qwenpaw-leader-skills").is_dir():
+        return ASSET_DIR / "qwenpaw-leader-skills"
     return ASSET_DIR / "qwenpaw-skills"
 
 
@@ -138,6 +143,14 @@ def _task_context_module():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def _prepared_text(prepared):
+    common = _task_context_module()
+    if hasattr(common, "prepared_text"):
+        return common.prepared_text(prepared)
+    # A standalone adapter can still have a pre-formatter Core bundle.
+    return prepared["fact"] + "\n" + json.dumps(common.model_context(prepared["context"]), ensure_ascii=False)
 
 
 @lru_cache(maxsize=1)
@@ -280,6 +293,15 @@ def _sanitizer_factory(_ctx: Any, _agent_config: Any):
                 await stream.aclose()
 
         async def on_system_prompt(self, agent: Any, current_prompt: str) -> str:
+            # Standalone plugin installs may have no Worker host package.
+            if "# AGENTS.md" in current_prompt and "# SOUL.md" in current_prompt:
+                try:
+                    from qwenpaw_worker.prompt_policies import deduplicate_workspace_policies
+                except ModuleNotFoundError as error:
+                    if error.name not in {"qwenpaw_worker", "qwenpaw_worker.prompt_policies"}:
+                        raise
+                else:
+                    current_prompt = deduplicate_workspace_policies(current_prompt)
             contract = _team_prompt(agent)
             if contract and contract not in current_prompt:
                 if os.getenv("AGENTTEAMS_AGENT_ROLE") == "manager":
@@ -295,7 +317,7 @@ def _sanitizer_factory(_ctx: Any, _agent_config: Any):
                 return
             if not creation_source:
                 operation = ((args.get("action"), args.get("taskId")) if tool_name == "task"
-                             and isinstance(args.get("action"), str) and args.get("action") in {"plan", "submit", "accept", "reject", "complete"}
+                             and isinstance(args.get("action"), str) and args.get("action") in {"plan", "submit", "accept", "reject", "complete", "rework"}
                              and isinstance(args.get("taskId"), str) else receipts.task_operation_command(args.get("command")))
                 if not operation:
                     return
@@ -305,6 +327,17 @@ def _sanitizer_factory(_ctx: Any, _agent_config: Any):
                     expected = task_id if task_id in _planning_tasks.get() else ""
                 elif action == "submit":
                     expected = _execution_task.get()
+                elif action == "rework":
+                    ready = (_phase_retry.get() or {}).get("readyContext") or {}
+                    if review_scope:
+                        # The receipt below identifies the replaced consumer.
+                        expected = task_id
+                    else:
+                        if (not _completion_task.get() or ready.get("id") != _completion_task.get()
+                                or not any(child.get("id") == task_id and child.get("submissionId") == args.get("submissionId")
+                                           for child in ready.get("acceptedResults", []))):
+                            return
+                        expected = task_id
                 elif action == "complete":
                     expected = _completion_task.get()
                 else:
@@ -327,6 +360,12 @@ def _sanitizer_factory(_ctx: Any, _agent_config: Any):
             _record_phase_error(result)
             if item.state != "success":
                 return
+            if not creation_source and action == "rework" and review_scope:
+                # Only a receipt replacing the submitted execution settles its
+                # review. A rework elsewhere leaves the pending candidate open.
+                nodes = (result.get("task") or {}).get("nodes") or []
+                if not any(node.get("reworkOf") == review_scope[0] for node in nodes):
+                    return
             if creation_source:
                 sources = _creation_sources.get()
                 refreshed = receipts.refresh_creation_inputs(result, sources or [], creation_source)
@@ -384,7 +423,9 @@ def _sanitizer_factory(_ctx: Any, _agent_config: Any):
                     and (result.get("notification") or {}).get("status") != "inline")
             elif action == "plan":
                 projected["phaseComplete"] = _planning_tasks.get().issubset(getattr(self, "_planned_tasks", set()) | {task_id})
-            item.content[:] = [TextBlock(text=json.dumps(projected, ensure_ascii=False))]
+            encode = getattr(_task_context_module(), "model_json", None)
+            content = encode(projected) if encode else json.dumps(projected, ensure_ascii=False)
+            item.content[:] = [TextBlock(text=content)]
             self._task_receipt_ids = seen | {receipt[0]}
             if creation_source:
                 if (os.getenv("AGENTTEAMS_AGENT_ROLE") in {"leader", "team_leader"}
@@ -401,7 +442,7 @@ def _sanitizer_factory(_ctx: Any, _agent_config: Any):
             self._finished_phase_receipt = "\n\n".join([fact, *[entry["fact"] for entry in extra]])
             self._finished_phase_display = _native_module().terminal_display(action, args, result) or "NO_REPLY"
             phase = _phase_retry.get()
-            if phase and phase.get("closure") and action == "complete":
+            if phase and phase.get("closure") and action in {"complete", "rework"}:
                 phase["settled"] = True
 
         def _record_intake_outcome(self, event_id: str, outcome: str) -> None:
@@ -751,7 +792,16 @@ def _sanitizer_factory(_ctx: Any, _agent_config: Any):
                     text = "".join(block.get("text", "") if isinstance(block, dict)
                                    else getattr(block, "text", "") for block in getattr(item, "content", []))
                     try:
-                        _record_phase_error(json.loads(text))
+                        result = json.loads(text)
+                        _record_phase_error(result)
+                        ready = (_phase_retry.get() or {}).get("readyContext")
+                        if ready and args.get("action") == "get" and isinstance(result, dict):
+                            common = _task_context_module()
+                            if hasattr(common, "reuse_ready_evidence"):
+                                refreshed = common.reuse_ready_evidence(result, ready)
+                                if refreshed != result:
+                                    from agentscope.message import TextBlock
+                                    item.content[:] = [TextBlock(text=common.model_json(refreshed))]
                     except (TypeError, ValueError):
                         pass
                     self._inject_task_receipt(item, "task", args, creation_source, related_sources)
@@ -1141,16 +1191,25 @@ async def _prepare_public_task_event(ctx: Any, event: dict) -> None:
     common = _task_context_module()
     prepared = {"planning": sorted(_planning_tasks.get())} if kind == "handoff" else {}
     if kind != "handoff":
+        if hasattr(common, "preparation_arguments"):
+            arguments = common.preparation_arguments(event)
+        else:  # Compatibility with a pre-projection Core bundle.
+            arguments = {"action": "begin" if kind == "task_assigned" else "get",
+                         "taskId": event.get("main_task_id" if kind in {"main_task_ready", "task_persist"} else "task_id")}
         if kind in {"main_task_ready", "task_persist"}:
             # The public MCP tool returns a node page. Verify all submissions
             # against the full CLI snapshot before projecting the model context.
-            result = await asyncio.to_thread(_native_module().task_cli.run, {"action": "get", "taskId": event["main_task_id"]})
+            result = await asyncio.to_thread(_native_module().task_cli.run, arguments)
             _record_phase_error(result)
         else:
-            result = await _prepare_task_context(ctx, "begin" if kind == "task_assigned" else "get", event.get("task_id"))
+            result = await _prepare_task_context(ctx, arguments["action"], arguments["taskId"])
         if (_phase_retry.get() or {}).get("failed"):
             return
         prepared = common.prepare(kind, event, result)
+        if kind == "main_task_ready" and hasattr(common, "with_ready_evidence"):
+            prepared = await asyncio.to_thread(common.with_ready_evidence, prepared, _native_module().task_cli.preview_text)
+            if (phase := _phase_retry.get()) is not None:
+                phase["readyContext"] = prepared["context"]
         if kind == "task_persist":
             ctx.extras["persistTurn"] = prepared["persistTurn"]
         if kind == "task_assigned":
@@ -1159,7 +1218,7 @@ async def _prepare_public_task_event(ctx: Any, event: dict) -> None:
             if field in prepared:
                 key = {"execution": "execution_task_token", "ack": "ack_scope_token", "review": "review_task_token", "completion": "completion_task_token"}[field]
                 ctx.extras[key] = variable.set(prepared[field])
-        ctx.inject_context(prepared["fact"] + "\n" + json.dumps(common.model_context(prepared["context"]), ensure_ascii=False), source="teamharness_public_task_prepared")
+        ctx.inject_context(_prepared_text(prepared), source="teamharness_public_task_prepared")
     if os.getenv("AGENTTEAMS_OTEL_ENABLED", "").lower() in {"true", "1"}:
         from at_native_telemetry import bind_task_context
         bind_task_context(prepared)
@@ -1184,15 +1243,24 @@ async def _prepare_public_task_event(ctx: Any, event: dict) -> None:
             await toolkit.remove_tool(name)
 
 
+# QwenPaw sorts injections by ascending priority. Keep stable role text
+# ahead of request-specific context (default 100), even if registered later.
+_TASK_SKILL_PRIORITY = 90
+
+
 def _load_phase_skill(ctx: Any, name: str) -> None:
     path = ASSET_DIR / "skills/team" / name / "SKILL.md"
     if path.is_file():
         text = path.read_text(encoding="utf-8")
-        if name == "task-management" and os.getenv("AGENTTEAMS_AGENT_ROLE") in {"worker", "standalone", "remote-member"}:
-            worker_instructions = getattr(_native_module().task_cli, "worker_instructions", None)
-            if worker_instructions is not None:
-                text = worker_instructions(text)
-        ctx.inject_context("The builtin " + name + " phase instructions are already loaded for this turn; do not reread them.\n" + text, source="teamharness_preloaded_skill")
+        if name == "task-management":
+            role = os.getenv("AGENTTEAMS_AGENT_ROLE", "worker")
+            cli = _native_module().task_cli
+            if hasattr(cli, "role_instructions"):
+                text = cli.role_instructions(text, role)
+            elif role in {"worker", "standalone", "remote-member"} and hasattr(cli, "worker_instructions"):
+                text = cli.worker_instructions(text)
+        ctx.inject_context("The builtin " + name + " phase instructions are already loaded for this turn; do not reread them.\n" + text, source="teamharness_preloaded_skill",
+                           priority=_TASK_SKILL_PRIORITY)
 
 
 async def _prepare_delivery_context(ctx: Any) -> None:
@@ -1337,8 +1405,7 @@ async def _manager_report_context(ctx: Any) -> bool:
             if os.getenv("AGENTTEAMS_OTEL_ENABLED", "").lower() in {"true", "1"}:
                 from at_native_telemetry import bind_task_context
                 bind_task_context(prepared)
-            ctx.inject_context(prepared["fact"] + "\n" + json.dumps(
-                _task_context_module().model_context(prepared["context"]), ensure_ascii=False),
+            ctx.inject_context(_prepared_text(prepared),
                 source="teamharness_task_room_context")
     route = meta.get("teamharness_requester_route")
     if isinstance(route, dict) and route.get("target_session"):

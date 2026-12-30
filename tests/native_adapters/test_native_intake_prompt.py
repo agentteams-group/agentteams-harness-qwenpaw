@@ -22,17 +22,16 @@ def available():
 
 @unittest.skipUnless(available(), "native SDK required")
 class NativeIntakePromptTest(unittest.TestCase):
-    def test_shared_intake_contract_reaches_actual_model_with_sdk_prompt_builder(self):
+    def build_agent(self, directory, role, files):
         from agentscope.agent import Agent
         from agentscope.formatter import OpenAIChatFormatter
-        from agentscope.message import Msg, TextBlock
+        from agentscope.message import TextBlock
         from agentscope.model import ChatModelBase, ChatResponse
         from pydantic import BaseModel
         from qwenpaw.config.config import AgentProfileConfig
         from qwenpaw.runtime.builder import AgentBuilder
         from qwenpaw.runtime.prompt_contributors import build_default_prompt_manager
 
-        root = core_source()
         spec = importlib.util.spec_from_file_location("native_intake_prompt", HARNESS / "adapters/teamharness/plugin.py")
         plugin = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(plugin)
@@ -47,18 +46,25 @@ class NativeIntakePromptTest(unittest.TestCase):
                 self.seen.append(json.dumps([args, kwargs], default=str))
                 return ChatResponse(content=[TextBlock(text="Understood")], is_last=True)
 
+        ctx = SimpleNamespace(workspace_dir=Path(directory), agent_id="fixture", extras={},
+            workspace=SimpleNamespace(plugins=SimpleNamespace(prompt_manager=build_default_prompt_manager())))
+        builder = AgentBuilder()
+        builder._build_env_context = lambda *_: ""
+        builder._get_driver_prompt_hints = lambda *_: []
+        host_prompt = builder.build_prompt(ctx, AgentProfileConfig(id="fixture", name=role, system_prompt_files=files))
+        model = Model()
+        agent = Agent(role, host_prompt, model,
+            middlewares=[plugin._sanitizer_factory(None, None)])
+        return agent, model, host_prompt
+
+    def test_shared_intake_contract_reaches_actual_model_with_sdk_prompt_builder(self):
+        from agentscope.message import Msg, TextBlock
+
+        root = core_source()
         async def run(directory):
             manager_prompt = root / "plugins/teamharness/prompts/manager/AGENTS.md"
             Path(directory, "MANAGER.md").write_text(manager_prompt.read_text(encoding="utf-8"), encoding="utf-8")
-            ctx = SimpleNamespace(workspace_dir=Path(directory), agent_id="fixture", extras={},
-                workspace=SimpleNamespace(plugins=SimpleNamespace(prompt_manager=build_default_prompt_manager())))
-            builder = AgentBuilder()
-            builder._build_env_context = lambda *_: ""
-            builder._get_driver_prompt_hints = lambda *_: []
-            host_prompt = builder.build_prompt(ctx, AgentProfileConfig(id="fixture", name="Manager", system_prompt_files=["MANAGER.md"]))
-            model = Model()
-            agent = Agent("Manager", host_prompt, model,
-                middlewares=[plugin._sanitizer_factory(None, None)])
+            agent, model, _ = self.build_agent(directory, "Manager", ["MANAGER.md"])
             await agent.reply(Msg(name="Human", role="user", content=[TextBlock(text="Please answer normally.")]))
             await agent.reply(Msg(name="Human", role="user", content=[TextBlock(text="Another ordinary question.")]))
             self.assertEqual(len(model.seen), 2)
@@ -76,6 +82,32 @@ class NativeIntakePromptTest(unittest.TestCase):
         with TemporaryDirectory() as directory, patch.dict(os.environ, {
             "AGENTTEAMS_AGENT_ROLE": "manager", "AGENTTEAMS_CONTROLLER_URL": "http://controller:8090",
         }):
+            asyncio.run(run(directory))
+
+    def test_legacy_role_files_supply_one_policy_pair_to_the_model(self):
+        from agentscope.message import Msg, TextBlock
+        from qwenpaw_worker.prompt_policies import (
+            PRIVATE_CLEANUP_PROMPT_POLICY,
+            SESSION_FILE_PROMPT_POLICY,
+        )
+
+        async def run(directory):
+            pair = SESSION_FILE_PROMPT_POLICY + "\n\n" + PRIVATE_CLEANUP_PROMPT_POLICY
+            files = {"AGENTS.md": "Agent preferences.\n\n" + pair,
+                     "SOUL.md": "Personal preferences.\n\n" + pair, "TEAMS.md": "Registered roster."}
+            for name, content in files.items():
+                Path(directory, name).write_text(content, encoding="utf-8")
+            agent, model, host = self.build_agent(directory, "Worker", list(files))
+            self.assertEqual(host.count(pair), 2)
+            await agent.reply(Msg(name="Human", role="user", content=[TextBlock(text="Hello")]))
+            self.assertEqual(len(model.seen), 1)
+            for text in ("Agent preferences.", "Personal preferences.", "Registered roster.",
+                         SESSION_FILE_PROMPT_POLICY.splitlines()[0], PRIVATE_CLEANUP_PROMPT_POLICY.splitlines()[0]):
+                self.assertEqual(model.seen[0].count(text), 1, text)
+            for name, content in files.items():
+                self.assertEqual(Path(directory, name).read_text(encoding="utf-8"), content)
+
+        with TemporaryDirectory() as directory, patch.dict(os.environ, {"AGENTTEAMS_AGENT_ROLE": "worker"}):
             asyncio.run(run(directory))
 
     def test_native_model_call_records_metadata_and_forwards_inputs_unchanged(self):

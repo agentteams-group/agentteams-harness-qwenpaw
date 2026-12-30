@@ -299,6 +299,27 @@ def test_plugin_does_not_patch_qwenpaw_private_runtime():
     assert "save_agent_config" not in source
 
 
+@pytest.mark.parametrize("role", ["worker", "leader"])
+def test_task_skill_precedes_dynamic_record_without_changing_it(monkeypatch, role):
+    module = load_plugin()
+    monkeypatch.setenv("AGENTTEAMS_AGENT_ROLE", role)
+    rendered = []
+    for record in ("first assignment", "different assignment"):
+        injections = []
+
+        def inject(text, *, source, priority=100):
+            injections.append((priority, text))
+
+        ctx = types.SimpleNamespace(inject_context=inject)
+        ctx.inject_context(record, source="teamharness_public_task_prepared")
+        module._load_phase_skill(ctx, "task-management")
+        prefix, body = [text for _, text in sorted(injections, key=lambda item: item[0])]
+        assert body == record
+        assert "## Read artifacts" in prefix
+        rendered.append(prefix)
+    assert rendered[0] == rendered[1]
+
+
 @pytest.mark.parametrize("role", ["worker", "standalone", "remote-member", "leader", "manager"])
 def test_task_preload_uses_core_worker_sections_when_available(monkeypatch, role):
     module = load_plugin()
@@ -307,12 +328,16 @@ def test_task_preload_uses_core_worker_sections_when_available(monkeypatch, role
     texts = []
     ctx = types.SimpleNamespace(inject_context=lambda text, **kw: texts.append(text))
     module._load_phase_skill(ctx, "task-management")
-    assert "## Execute as Worker" in texts[0] and "## Read artifacts" in texts[0]
-    if hasattr(cli, "worker_instructions") and role in {"worker", "standalone", "remote-member"}:
+    assert "## Read artifacts" in texts[0]
+    if hasattr(cli, "role_instructions") and role in {"leader", "manager"}:
+        assert "## Execute as Worker" not in texts[0]
+        assert ("## Plan as Leader" in texts[0]) == (role == "leader")
+    elif hasattr(cli, "worker_instructions") and role in {"worker", "standalone", "remote-member"}:
         assert "## Manager intake" not in texts[0] and "## Review as Leader" not in texts[0]
         assert "## Plan as Leader" not in texts[0] and "## Complete as Leader" not in texts[0]
     else:
         assert "## Manager intake" in texts[0]
+    monkeypatch.delattr(cli, "role_instructions", raising=False)
     monkeypatch.delattr(cli, "worker_instructions", raising=False)
     module._load_phase_skill(ctx, "task-management")
     assert "## Manager intake" in texts[-1]
@@ -442,3 +467,35 @@ def test_roster_injection_cannot_replace_the_shared_intake_protocol(monkeypatch)
     assert '"leader": "lead"' in roster
     assert "spec:<complete original" not in roster
     assert "protocol and registered" not in roster
+
+
+@pytest.mark.parametrize("gap", ["\n\n", "\n\n\n\n"])
+def test_legacy_system_prompt_preserves_one_complete_policy_pair(monkeypatch, gap):
+    from qwenpaw_worker.prompt_policies import (
+        PRIVATE_CLEANUP_PROMPT_POLICY,
+        SESSION_FILE_PROMPT_POLICY,
+    )
+
+    module = load_plugin()
+    monkeypatch.setitem(sys.modules, "agentscope.middleware", types.SimpleNamespace(MiddlewareBase=object))
+    monkeypatch.setenv("AGENTTEAMS_AGENT_ROLE", "leader")
+    middleware = module._sanitizer_factory(None, None)
+    pair = SESSION_FILE_PROMPT_POLICY + "\n\n" + PRIVATE_CLEANUP_PROMPT_POLICY
+    agents = "# AGENTS.md" + gap + "Project instructions.\n\n" + pair
+    soul = "# SOUL.md" + gap + "Keep answers brief.\n\n" + pair
+    teams = "# TEAMS.md" + gap + "Roster."
+    host = gap.join([agents, soul, teams])
+    contract = module._team_prompt(None)
+    assert contract
+
+    def render(prompt):
+        return asyncio.run(middleware.on_system_prompt(None, prompt))
+
+    result = render(host)
+    assert result.count(pair) == 1
+    assert result.endswith(soul + gap + teams + "\n\n" + contract)
+    assert "Project instructions." in result
+    assert render(result) == result
+    for prompt in (agents, soul, teams + "\n\n" + pair, host.replace(pair, pair + " Custom rule.", 1),
+                   host.replace("SOUL.md", "NOTES.md"), host.replace(agents, agents + "\n\nMore context.")):
+        assert render(prompt) == prompt + "\n\n" + contract

@@ -41,11 +41,13 @@ def test_native_terminal_fact_is_saved_but_only_business_reply_is_visible(intake
                 input=json.dumps({'command': 'agt task create --leader lead --title Own' if intake
                                   else 'agt task submit own --summary Done'}))], is_last=True)
 
+    notice = '已受理「Own」，接下来在任务房间规划和执行。[查看任务](#workbench/tasks/main/collaboration?room=%21task%3Atest)'
+
     async def run():
         async def execute(command: str):
             if intake:
                 assert 'AGENTTEAMS_ORIGIN_EVENT_ID=$request' in command
-                return {'sourceEventId': '$request', 'task': {'id': 'main', 'kind': 'main', 'title': 'Own',
+                return {'sourceEventId': '$request', 'displayText': notice, 'task': {'id': 'main', 'kind': 'main', 'title': 'Own',
                     'status': 'planned', 'roomId': '!task:test', 'spec': 'Repeated complete snapshot'},
                     'notification': {'status': 'queued', 'eventId': 'notice', 'recipient': 'lead'}}
             return {'task': {'id': 'own', 'status': 'submitted', 'submissionId': 'submission',
@@ -74,7 +76,7 @@ def test_native_terminal_fact_is_saved_but_only_business_reply_is_visible(intake
                 assert next(event for event in events if isinstance(event, ReplyEndEvent)).finished_reason == 'completed'
             visible = final_blocks[0].text
             assert ('已受理' in visible and '查看任务' in visible) if intake else visible == 'NO_REPLY'
-            assert final_blocks[0].text == visible
+            assert visible == (notice if intake else "NO_REPLY")
             assert model.calls == 1
             native = json.dumps(await model.formatter.format(agent.state.context), ensure_ascii=False)
             assert 'Task system receipt' in native
